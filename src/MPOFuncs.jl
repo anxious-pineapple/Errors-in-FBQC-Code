@@ -21,8 +21,8 @@ Pipeline: g2 -> gᵢ(t) couplings  ->  drho gives dρ/dt  ->  cash_karppe takes 
 
 2. Right-hand side dρ/dt   (all: dephasing D[√κ σz] with κ = deph/2, same as g2)
    drho                    Non-Hermitian form Kρ + ρK† + L₀ρL₀† + κσzρσz, K written out by hand.     IN USE
-     pre_term, post_term,  Build K, K†, L₀/L₀† as MPOs from an OpSum. Emitter term is "A",1,"Adag",1 = c c†
-     Lo                    (not c†c): adds -γρ, which the per-step renormalisation removes.  REFERENCE FORM
+     pre_term, post_term,  Build K, K†, L₀/L₀† as MPOs from an OpSum. Emitter term is c†c (was c c†, which
+     Lo                    only worked at dim 3: at dim 2 it is I - c†c and flips the decay).       REFERENCE FORM
    operator_builder        Same K, K†, L₀, L₀† written directly as bond-dim 3 / 2 MPOs, built once per run and
                            called as ops(t) by drho (matches the OpSum versions to ~1e-16).          IN USE
 
@@ -177,6 +177,7 @@ end
 
 
 function beamsplitter!(MPO_i, site_list, index_1, index_2)
+    # symmetric 50:50 BS, U = exp(-iπ/4 (a†b + ab†)), a† -> (a† - i b†)/√2: unitary, not Hermitian. Not the Hadamard BS used by the PEPS functions
     # more relvant for sites not next to each other
     cutoff = 1E-12
     op_1 = ((op("A",site_list[index_1]) * op("Adag",site_list[index_2])) + (op("A",site_list[index_2]) * op("Adag",site_list[index_1])))
@@ -201,6 +202,7 @@ function beamsplitter!(MPO_i, site_list, index_1, index_2)
 end
 
 function beamsplitter_nextsite!(MPO_i, site_list, index_1)
+    # symmetric 50:50 BS, U = exp(-iπ/4 (a†b + ab†)), a† -> (a† - i b†)/√2: unitary, not Hermitian. Not the Hadamard BS used by the PEPS functions
     cutoff = 1E-12
     
     op_1 = ((op("A",site_list[index_1]) * op("Adag",site_list[index_1+1])) + (op("A",site_list[index_1+1]) * op("Adag",site_list[index_1])))
@@ -216,6 +218,7 @@ function beamsplitter_nextsite!(MPO_i, site_list, index_1)
 end
 
 function beamsplitter_peps_tensor(tens1, tens2, site1, site2)
+    # Hadamard 50:50 BS, U = exp(-iπ/√8 H), a† -> (a† + b†)/√2, b† -> (a† - b†)/√2: unitary and Hermitian (U² = I) while the pair holds < dim photons
     # here applying itensor first, svd later
     #interlayer beamsplitter
     inds3 = uniqueinds(tens1, tens2)
@@ -232,13 +235,12 @@ function beamsplitter_peps_tensor(tens1, tens2, site1, site2)
     # bs_op2 = exp((im/4) * pi * bs_op)
     # bs_optop = replaceprime(bs_op, 1, 2)
     # @show inds(bs_op)
+    # U ρ U†, renaming only the site indices so bonds to the rest of the network are untouched. The earlier
+    # mult_term' * ... ; swapprime(conj(mult_term), 1, 0) gave (U ρ U†)† per bond value: wrong once SVDs make the bond basis complex
     mult_term = tens1 * tens2
-    mult_term = bs_op' * mult_term
-    mult_term = replaceprime(mult_term, 2=>1)
-
-    mult_term = mult_term' * swapprime(conj(bs_op), 1, 0)
-    mult_term = replaceprime(mult_term, 2=>1)
-    mult_term = swapprime(conj(mult_term), 1, 0)
+    mult_term = replaceinds(bs_op' * mult_term, [site1'', site2''] => [site1', site2'])
+    mult_term = replaceinds(mult_term, [site1', site2'] => [site1'', site2'']) * conj(bs_op)
+    mult_term = replaceinds(mult_term, [site1', site2', site1'', site2''] => [site1, site2, site1', site2'])
     # @show inds(mult_term)
     u, s, v = svd(mult_term, inds3; cutoff=1E-12)
     tens1_new = u
@@ -271,6 +273,7 @@ end
 
 
 function beamsplitter_peps_svd(tens1, tens2, site1, site2)
+    # symmetric 50:50 BS, U = exp(-iπ/4 (a†b + ab†)), a† -> (a† - i b†)/√2: unitary, not Hermitian. Not the Hadamard BS used by the PEPS functions
     # # here svd on beamsplitter first, then apply
 
     # inds3 = uniqueinds(tens1, tens2)
@@ -636,7 +639,7 @@ end
 function pre_term(sites, g_f, rg, dep, t)
     no_cavs = length(sites) - 1
     pre = OpSum()
-    pre += (rg^2),"A",1,"Adag",1
+    pre += (rg^2),"Adag",1,"A",1
     pre += dep,"I",1
     for i=1:no_cavs
         pre += (2*rg*conj(g_f[i](t))),"A",1,"Adag",i+1
@@ -652,7 +655,7 @@ end
 function post_term(sites, g_f, rg, dep, t)
     no_cavs = length(sites) - 1
     post = OpSum()
-    post += (rg^2),"A",1,"Adag",1
+    post += (rg^2),"Adag",1,"A",1
     post += dep,"I",1
     for i=1:no_cavs
         post += (2*rg*g_f[i](t)),"Adag",1,"A",i+1
@@ -690,7 +693,7 @@ function operator_builder(sites, g_f, rg, κ)
     Id = [mat("I", s) for s in sites]
     A = [mat("A", s) for s in sites]
     Ad = [mat("Adag", s) for s in sites]
-    AAd = A[1] * Ad[1]                      # "A",1,"Adag",1 in pre_term: c c†, not c†c
+    AdA = Ad[1] * A[1]                      # c†c ("Adag",1,"A",1 in pre_term)
     lK = [Index(3, "Link,l=$k") for k in 1:n-1]
     lL = [Index(2, "Link,l=$k") for k in 1:n-1]
 
@@ -719,7 +722,7 @@ function operator_builder(sites, g_f, rg, κ)
             V[1, 1, :, :] = V[2, 2, :, :] = Id[k]
             if k == 1
                 W[1, 2, :, :] = rg * A[1]
-                W[1, 3, :, :] = rg^2 * AAd + κ * Id[1]
+                W[1, 3, :, :] = rg^2 * AdA + κ * Id[1]
                 V[1, 2, :, :] = rg * A[1]
             else
                 gk = g[k-1]
@@ -840,7 +843,9 @@ function capture_photon(no_cavs, depha, gamma, dt, t_final; progress=true, progr
                         dt_start=1e-5, min_dt=1e-12, t_stop=t_final, couplings=nothing, tol=1e-4)
     g_f, eigenvals = isnothing(couplings) ? photon_couplings(no_cavs, depha, gamma, dt, t_final) : couplings
 
-    sys_sites = siteinds("Qudit", no_cavs+1, dim=3)
+    # dim 2: the dynamics conserve or lower the excitation number and start from one excitation, so no site
+    # ever holds 2 photons
+    sys_sites = siteinds("Qudit", no_cavs+1, dim=2)
     input_list = repeat(["Ground",],no_cavs+1)
     input_list[1] = "Excite1"
     sys = MPO(sys_sites, input_list)
@@ -915,6 +920,7 @@ function peps_zipper(signal_mpo, ancilla_mpo, signal_sites, ancilla_sites)
 end
 
 function beamsplitter_peps_tensor_linear!(peps, peps_sites, layer, site_i, site_j)
+    # Hadamard 50:50 BS, U = exp(-iπ/√8 H), a† -> (a† + b†)/√2, b† -> (a† - b†)/√2: unitary and Hermitian (U² = I) while the pair holds < dim photons
     # within layer beamsplitter, gate is split by svd along the chain site_i..site_j (max 4 apart)
     # site_i and site_j are site numbers and not the site objects
     bs_list = [;]
@@ -953,6 +959,7 @@ function beamsplitter_peps_tensor_linear!(peps, peps_sites, layer, site_i, site_
 end
 
 function beamsplitter_peps_tensor_nonlinear!(peps, peps_sites, layer, site_i, site_j)
+    # Hadamard 50:50 BS, U = exp(-iπ/√8 H), a† -> (a† + b†)/√2, b† -> (a† - b†)/√2: unitary and Hermitian (U² = I) while the pair holds < dim photons
     # within layer beamsplitter between two sites, gate split in two by svd and applied to site_i and site_j only
     # site_i and site_j are site numbers and not the site objects
     bs_list = [;]

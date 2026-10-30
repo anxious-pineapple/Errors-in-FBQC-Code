@@ -1,4 +1,4 @@
-using ITensors
+using ITensors, ITensorMPS
 using .MPOFuncs
 using Plots
 using BenchmarkTools
@@ -437,9 +437,11 @@ detect_mpo = detect_10_anymode(peps_sites[2,:])
 truncate!(detect_mpo, cutoff=1e-5)
 plot(linkdims(detect_mpo))
 
-detect_mpo = detect_W_anymode(peps_sites[2,:]) 
-plot(linkdims(detect_mpo))
-truncate!(detect_mpo, cutoff=1e-5)
+# W projector = exactly one photon over all ancillas, not the GHZ herald; detect_10_anymode above (one click on
+# ancillas 1, 3, 5) heralds (|101010> + |010101>)/√2 with probability 1/256 for ideal photons
+# detect_mpo = detect_W_anymode(peps_sites[2,:])
+# plot(linkdims(detect_mpo))
+# truncate!(detect_mpo, cutoff=1e-5)
 comb=1
 
 
@@ -536,3 +538,107 @@ tr[1]
 # expectation value
 
 
+
+
+## ---------------------------------------------------------------------------------------------------------------
+# Same circuit as a 3D network, to compare with the mode-major chain above.
+# Signal site (x, y) is mode x of photon y: s1m1 at (1,1,0), s2m1 at (1,2,0), s1m2 at (2,1,0). Ancilla (x, y) sits
+# below it at z = -1. Each photon's MPO lies along x and every beamsplitter acts inside one mode column x, so no
+# swaps are needed. Site (x, y) is chain site 6(x-1)+y of peps_sites, so the herald, GHZ projector and stabiliser
+# MPOs built on the chain work for both methods.
+
+chain(x, y) = 6(x-1) + y
+
+function ghz3d_init(mpo_i, sites_i, sig_chain, anc_chain, no_cavs)
+    # one copy of the photon MPO per row y with its own links; ancillas start in vacuum with no bonds
+    S = Array{ITensor}(undef, no_cavs, 6)
+    A = Array{ITensor}(undef, no_cavs, 6)
+    old_links = [commonind(mpo_i[x], mpo_i[x+1]) for x=1:no_cavs-1]
+    for y=1:6
+        links = sim.(old_links)
+        for x=1:no_cavs
+            s = sig_chain[chain(x,y)]
+            t = replaceinds(mpo_i[x], [sites_i[x], sites_i[x]'], [s, s'])
+            x > 1 && (t = replaceind(t, old_links[x-1], links[x-1]))
+            x < no_cavs && (t = replaceind(t, old_links[x], links[x]))
+            S[x,y] = t
+            A[x,y] = op("Ground", anc_chain[chain(x,y)])
+        end
+    end
+    return S, A
+end
+
+function ghz3d_circuit!(S, A, sig_chain, anc_chain, no_cavs)
+    # beamsplitter_peps_tensor works on any two tensors, making a new bond if they don't share one
+    for x=1:no_cavs
+        s, a = [sig_chain[chain(x,y)] for y=1:6], [anc_chain[chain(x,y)] for y=1:6]
+        for (i, j) in ((1,2), (3,4), (5,6))
+            S[x,i], S[x,j] = MPOFuncs.beamsplitter_peps_tensor(S[x,i], S[x,j], s[i], s[j])
+        end
+        for y=1:6
+            S[x,y], A[x,y] = MPOFuncs.beamsplitter_peps_tensor(S[x,y], A[x,y], s[y], a[y])
+        end
+        for (i, j) in ((2,3), (4,5), (6,1))
+            A[x,i], A[x,j] = MPOFuncs.beamsplitter_peps_tensor(A[x,i], A[x,j], a[i], a[j])
+        end
+    end
+    return nothing
+end
+
+# Tr(O ρ Π_herald), contracted one mode column at a time; O = nothing is the identity
+function ghz3d_measure(S, A, sig_chain, herald, O=nothing)
+    val = ITensor(1.0)
+    for x=1:size(S, 1)
+        col = ITensor[val]
+        for y=1:6
+            k = chain(x,y)
+            push!(col, S[x,y] * (isnothing(O) ? delta(sig_chain[k], sig_chain[k]') : O[k]))
+            push!(col, A[x,y] * herald[k])
+        end
+        val = contract(col; sequence=ITensors.optimal_contraction_sequence(col))
+    end
+    return scalar(val)
+end
+
+# same for the chain method, whose saved signal tensors already hold the heralded ancillas
+function ghz1d_measure(tops, sig_chain, O=nothing)
+    val = ITensor(1.0)
+    for k in eachindex(tops)
+        val *= tops[k] * (isnothing(O) ? delta(sig_chain[k], sig_chain[k]') : O[k])
+    end
+    return scalar(val)
+end
+
+# GHZ+ projector on mode 1 and the stabilisers XXX, ZZI, IZZ (dual rail qubits (1,2), (3,4), (5,6), summed over modes)
+function ghz_ops(sig_chain, no_cavs)
+    occ(first) = [k <= 6 && isodd(k) == first ? 2 : 1 for k=1:6no_cavs]
+    ghz = (MPS(sig_chain, occ(true)) + MPS(sig_chain, occ(false))) / sqrt(2)
+    X, Z = [OpSum() for q=1:3], [OpSum() for q=1:3]
+    for q=1:3, x=1:no_cavs
+        a, b = chain(x, 2q-1), chain(x, 2q)
+        X[q] += "A",a,"Adag",b
+        X[q] += "Adag",a,"A",b
+        Z[q] += "N",a
+        Z[q] -= "N",b
+    end
+    X, Z = [MPO(o, sig_chain) for o in X], [MPO(o, sig_chain) for o in Z]
+    return (GHZ = outer(ghz', ghz), XXX = apply(X[1], apply(X[2], X[3])), ZZI = apply(Z[1], Z[2]), IZZ = apply(Z[2], Z[3]))
+end
+
+## compare the two methods: both should give P = 1/256 and F = XXX = ZZI = IZZ = 1 for ideal photons
+sig_chain, anc_chain = peps_sites[1,:], peps_sites[2,:]
+herald = detect_10_anymode(anc_chain)
+S3, A3 = ghz3d_init(mpo_i, sites_i, sig_chain, anc_chain, no_cavs)
+@time ghz3d_circuit!(S3, A3, sig_chain, anc_chain, no_cavs)
+ghz_meas = ghz_ops(sig_chain, no_cavs)
+
+tops = vcat([load("Data/peps_ghz_dep" * string(trunc(Int, dep*10000)) * "no_cavs" * string(Int(no_cavs)) * "part_" * string(n) * ".jld2", "peps_top") for n=1:no_cavs]...)
+
+for (name, meas) in (("3D network", O -> ghz3d_measure(S3, A3, sig_chain, herald, O)), ("mode-major chain", O -> ghz1d_measure(tops, sig_chain, O)))
+    P = real(meas(nothing))
+    println(name, ": P = ", round(P, sigdigits=6), " (1/256 = ", round(1/256, sigdigits=6), ")",
+            ", F = ", round(real(meas(ghz_meas.GHZ))/P, digits=5),
+            ", <XXX> = ", round(real(meas(ghz_meas.XXX))/P, digits=5),
+            ", <ZZI> = ", round(real(meas(ghz_meas.ZZI))/P, digits=5),
+            ", <IZZ> = ", round(real(meas(ghz_meas.IZZ))/P, digits=5))
+end

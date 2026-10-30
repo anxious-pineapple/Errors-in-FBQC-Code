@@ -77,3 +77,21 @@ julia --project=. -e 'using CondaPkg; CondaPkg.resolve()'
 ```
 to actually install it. Commit `CondaPkg.toml` — never commit `.CondaPkg/`
 itself (it's gitignored on purpose, it's a build artifact).
+
+## Beamsplitter conventions
+
+`src/MPOFuncs.jl` has two different 50:50 beamsplitters. Both are unitary, but they apply different phases, so the same circuit heralds different Bell states.
+
+| Gate | Functions | Mode map | Hermitian? |
+|---|---|---|---|
+| Symmetric, `exp(-iπ/4 (a†b + ab†))` | `beamsplitter!`, `beamsplitter_nextsite!`, `beamsplitter_peps_svd` | a† → (a† − i b†)/√2 | No |
+| Hadamard, `exp(-iπ/√8 H)` | `beamsplitter_peps_tensor`, `beamsplitter_peps_tensor_linear!`, `beamsplitter_peps_tensor_nonlinear!` | a† → (a† + b†)/√2, b† → (a† − b†)/√2 | Yes (U² = I), while the pair holds fewer than `dim` photons |
+
+Bell-state circuit (`Code/Ch2_Code`) with ideal photons and a 1100 herald:
+
+| Script | Beamsplitter | 2nd ancilla layer | Heralded state | Probability |
+|---|---|---|---|---|
+| `BellState_PEPS.jl` | Hadamard | (1,3) (2,4) | Φ⁻ = (\|00⟩ − \|11⟩)/√2 | 1/32 |
+| `BellState_linearMPO.jl` | symmetric | (1,4) (2,3) | Ψ⁺ = (\|01⟩ + \|10⟩)/√2 | 1/32 |
+
+`ideal_bell` and `stabalizer_gen` assume Φ⁻, so use them only with the Hadamard gates.

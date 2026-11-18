@@ -5,7 +5,7 @@ using ITensors, ITensorMPS, Integrals, QuantumOptics, LinearAlgebra, Interpolati
 using KrylovKit: eigsolve
 using TensorOperations   # backend for ITensors.optimal_contraction_sequence (Bell state PEPS)
 export beamsplitter!, swap_nextsite!, swap_ij!, trace, measure_corel, measure_a, g_34, g2, cash_karppe, capture_photon,
-       photon_couplings
+       photon_couplings, create_photon_direct
 # export ITensors, beamsplitter!, drho, trace, measure_corel, measure_a, g_34, g2, cash_karppe, cash_karppe_evolve
 
 #= ===================================== EVOLUTION FUNCTIONS: OVERVIEW =====================================
@@ -37,10 +37,14 @@ Pipeline: g2 -> gᵢ(t) couplings  ->  drho gives dρ/dt  ->  cash_karppe takes 
                              largest only (call g2 directly for the full spectrum).    IN USE BY EVERY SCRIPT
                              Steps with cash_karppe (tol 1e-4, max step 10·dt), ends exactly at t_final. kwargs:
                                progress=true, progress_every=1.0   progress bar
-                               cutoff=1e-12        truncate! ρ each step (nothing = never), also used for every
-                                                   truncation inside drho (1e-12 there if nothing); ~5x faster
-                                                   than never at 4 cavities, result changes ~1e-4
-                               dt_start=1e-5       first step size tried (small, so the first step isn't rejected)
+                               cutoff=1e-12        used for every truncation during the evolution: the sums inside
+                                                   drho and cash_karppe (1e-12 there if nothing)
+                               final_cutoff=nothing  truncate! ρ once after the last step (nothing = don't).
+                                                   cutoff=1e-16, final_cutoff=1e-12 reaches the ideal χ = 2,
+                                                   but is many times slower from 7 cavities up
+                               t_min=1e-8          floor on t in the couplings gᵥ(t) ~ 1/√t; see g2 (ignored if couplings= is given)
+                               dt_start=t_min/10   first step size tried (below t_min, so the capped region is resolved)
+                               hist_cutoff=final_cutoff  record bond dims as if truncated at this cutoff (see capture_photon)
                                t_stop=t_final      evolve only to t_stop (g2 still uses t_final), for profiling
                                couplings=nothing   precomputed photon_couplings(...) to skip g2 (reuse across runs)
                                min_dt=1e-12        floor passed to cash_karppe; raise (e.g. 1e-4) to stop the
@@ -48,6 +52,9 @@ Pipeline: g2 -> gᵢ(t) couplings  ->  drho gives dρ/dt  ->  cash_karppe takes 
                                                    trading accuracy there for speed. Does not affect g2.
                                tol=1e-4            cash_karppe's per-step error tolerance
    photon_couplings          the g2 call capture_photon makes; compute once per dephasing, pass as couplings=
+   create_photon_direct      Same arguments and (mpo, sites, eigenvals) as capture_photon, but no evolution: ρ =
+                             p₀|0⟩⟨0| + Σ nᵢ|1ᵢ⟩⟨1ᵢ| from g2's nᵢ, χ = 2 on every bond. The state capture_photon
+                             converges to (spontaneous emission only); eigenvals= skips g2.            NEW
 
 5. Progress display
    print_progress          One-line bar redrawn in place: t/t_final, dt, χ, elapsed, ETA.
@@ -101,8 +108,26 @@ function ITensors.op(::OpName"Sz" , ::SiteType"Qudit" , d::Int)
     return mat
 end
 
-function n_copy_mpo(mpo_i, sites, n)
+# The same MPO on Qudit sites of dimension d ≥ the current one: the extra levels are empty. (replaceind can't change
+# an index's dimension, so each site is mapped through the isometry |k⟩ -> |k⟩, k < dim.)
+function pad_sites(mpo_i, sites, d)
+    d >= dim(sites[1]) || error("pad_sites: can't shrink sites of dim $(dim(sites[1])) to $d")
+    new_sites = siteinds("Qudit", length(sites), dim=d)
+    out = MPO(length(sites))
+    for i in eachindex(sites)
+        P = ITensor(Matrix{Float64}(I, dim(sites[i]), d), sites[i], new_sites[i])
+        out[i] = mpo_i[i] * P * prime(P)
+    end
+    return out, new_sites
+end
+
+# site_dim: copies meet at beamsplitters, where two photons can bunch into one mode, so the sites need room for 2.
+# capture_photon and create_photon_direct return dim-2 sites (one photon at most), and on those the HOM dip can't form:
+# g_34_new gives ≈ 1 - the distinguishability (0.9895 vs 0.0105, 2 cavities, depha 0.02). Before commit 2c9a3b0
+# capture_photon used dim 3, so the default pads to that.
+function n_copy_mpo(mpo_i, sites, n; site_dim=max(dim(sites[1]), 3))
     #Assuming qudit
+    dim(sites[1]) < site_dim && ((mpo_i, sites) = pad_sites(mpo_i, sites, site_dim))
     l = length(mpo_i)
     new_inds = siteinds("Qudit", n*l, dim=dim(sites[1]))
     I_mpo = MPO(l*n)
@@ -130,8 +155,12 @@ function join(mpo_1, sites1, mpo_2, sites2)
     #creates new mpo in order given in input
     l1 = length(mpo_1)
     l2 = length(mpo_2)
+    # one site dimension for both, the larger (a dim-2 photon from capture_photon joined to a dim-3 ancilla, say)
+    d = max(dim(sites1[1]), dim(sites2[1]))
+    dim(sites1[1]) < d && ((mpo_1, sites1) = pad_sites(mpo_1, sites1, d))
+    dim(sites2[1]) < d && ((mpo_2, sites2) = pad_sites(mpo_2, sites2, d))
 
-    new_inds = siteinds("Qudit", l1+l2, dim=dim(sites1[1]))
+    new_inds = siteinds("Qudit", l1+l2, dim=d)
     I_mpo = MPO(l1+l2)
 
     I_op = OpSum()
@@ -547,7 +576,8 @@ end
 #   Δ:    emitter detuning. Δ ≠ 0 also needs a Δ·c†c term in drho's Hamiltonian (not implemented there).
 #   ε_res: mode j is only resolved once it has carried ε_res of its photon (see comments below).
 #   n_eig: compute only the n_eig largest eigenvalues/modes (≥ no_cavs); nothing = all of them.
-function g2(gamma, deph, t_fin, dt, no_cavs; reverse=false, Δ=0.0, ε_res=1e-10, n_eig=nothing)
+#   t_min: floor on t in gᵥ(t) ~ 1/√t, see below. The couplings are only built with it, so it doesn't change nᵢ.
+function g2(gamma, deph, t_fin, dt, no_cavs; reverse=false, Δ=0.0, ε_res=1e-10, n_eig=nothing, t_min=1e-8)
 
     basis = SpinBasis(1//2)
     a = sigmam(basis)
@@ -604,12 +634,13 @@ function g2(gamma, deph, t_fin, dt, no_cavs; reverse=false, Δ=0.0, ε_res=1e-10
     # i.e. Gram-Schmidt done locally in time, with no 1/√t anywhere in the recursion.
     #
     # t = 0: uⱼ ~ t^(j-1), so gⱼ ~ ∓√(2j-1)/√t diverges. We store Gⱼ = √t·gⱼ, which is finite, and return
-    # gv_f[j](t) = Gⱼ(t)/√max(t, t_min) with t_min = dt/2, so the MPO evolution (which starts at t = 0) sees a
-    # finite coupling. Cavity 1 is therefore under-coupled for t < t_min, letting through ~t_min of the leading edge.
+    # gv_f[j](t) = Gⱼ(t)/√max(t, t_min), so the MPO evolution (which starts at t = 0) sees a finite coupling.
+    # Cavity 1 is therefore under-coupled for t < t_min and lets ~0.4·t_min of mode 1 past it (5 cavities, depha 0.02),
+    # leaving a false coherence |g[cav 1, cav j]| ≈ 0.21·t_min that adds to the bond dimension. t_min used to be dt/2
+    # (grid step, so capture_photon's dt/10), which gave 2e-4. It costs steps: 7 cavities to t = 3 takes 543 steps at 1e-8 against 203 at 1e-3, about twice the time.
     # The early-time t^(j-1) behaviour of higher modes is below what the discretised eigenvectors resolve,
     # so mode j is only resolved from t_res[j], where it has carried ε_res of its photon (Nⱼ > ε_res).
     # Before that, later modes are set to 0 and gⱼ continues as the c/√t form matched at t_res[j].
-    t_min = dt / 2
     V = copy(eigens[:, 1:no_cavs])           # V[:,i] holds vᵢ^(j), updated as each cavity j is added
     G = zeros(ComplexF64, t_size, no_cavs)   # Gⱼ = √t·gⱼ on the grid
     gv_f = [;]
@@ -823,10 +854,20 @@ function cash_karppe(sys, d_rho, t, dt; tol=1e-4, p_=nothing, max_dt=Inf, safety
     end
 end
 
-# cutoff: rho is compressed with truncate! after every step (nothing = never). The Cash-Karp update adds MPOs
-# without truncating, so otherwise the bond dimension keeps growing with numerical noise (4 cavities at t = 1:
-# χ = 45, of which ~14 survive cutoff 1e-12).
+# cutoff: rho is compressed by the Cash-Karp sum in cash_karppe at every step, and only normalised after that: dividing by
+# Tr ρ leaves the singular values' relative sizes alone, so there is nothing new to truncate. That sum compresses by
+# density matrix, which leaves more than an SVD truncate! at 1e-16 (peak χ 51 vs 23 at 5 cavities to t = 2), but at no
+# cost in run time (124 vs 132 s) and with the same χ after final_cutoff.
+# Evolve tight, truncate once: truncation error builds up over the steps to ~10√cutoff, more than the same cutoff can
+# later remove (~0.7√cutoff). So 1e-12 every step ends at χ = 4 on the cavity bonds, with spurious coherences ~1e-5,
+# while 1e-16 every step followed by final_cutoff = 1e-12 ends at the ideal χ = 2 (5 cavities, t_final = 30). That isn't
+# the default because of its cost: 7 cavities to t = 3 took 223 s at 1e-12 and hadn't finished after 19 min at 1e-16
+# (measured with the earlier per-step truncate!). The state barely differs: 1e-12 is 5.4e-5 in trace distance from ideal.
+# final_cutoff: one truncate! of ρ after the last step, before the emitter is traced out. Must stay below ~nₙ², the
+# squared occupation of the last mode, or it removes real population.
 # Steps with the accept/reject cash_karppe (tol 1e-4, max step 10·dt) and lands exactly on t_final.
+# t_min: floor on t in the couplings, see g2. Ignored when couplings= is given: pass it to photon_couplings instead.
+# min_dt must stay below t_min, or the solver can't resolve the capped region.
 # dt_start: size of the first step tried. The couplings diverge as 1/√t near t = 0, so a first try of dt gets
 # rejected a few times (2-3 retries of 6 RHS calls); a small start avoids that, and the step can grow 5x per step.
 # t_stop: stop the evolution early (couplings are still built for the full t_final window), e.g. for profiling.
@@ -835,13 +876,17 @@ end
 # Also returns the bond-dimension history of the full emitter+cavities chain (after truncation): t_hist[k] and
 # linkdims_hist[k] for every accepted step, starting with t = 0. Bond 1 is emitter-cavity 1, bond i is cavity i-1 - cavity i.
 # Callers that unpack only three values (mpo, sites, eigenvals) are unaffected.
+# hist_cutoff: record linkdims of a copy truncated at this cutoff instead of linkdims(ρ). Recording only: ρ itself is
+# untouched. A very small cutoff limits truncation error but keeps tiny values, so linkdims(ρ) overstates the bond dimension
+# the state needs. nothing = record linkdims(ρ) as it is; the last entry is then from before final_cutoff.
 
 # The g2 call capture_photon uses: dt/5 grid, the no_cavs largest modes. Returns (g_f, eigenvals).
-photon_couplings(no_cavs, depha, gamma, dt, t_final) = g2(gamma, depha, t_final, dt/5, no_cavs; n_eig=no_cavs)
+photon_couplings(no_cavs, depha, gamma, dt, t_final; t_min=1e-8) = g2(gamma, depha, t_final, dt/5, no_cavs; n_eig=no_cavs, t_min=t_min)
 
 function capture_photon(no_cavs, depha, gamma, dt, t_final; progress=true, progress_every=1.0, cutoff=1e-12,
-                        dt_start=1e-5, min_dt=1e-12, t_stop=t_final, couplings=nothing, tol=1e-4)
-    g_f, eigenvals = isnothing(couplings) ? photon_couplings(no_cavs, depha, gamma, dt, t_final) : couplings
+                        final_cutoff=nothing, t_min=1e-8, dt_start=t_min/10, min_dt=1e-12,
+                        t_stop=t_final, couplings=nothing, tol=1e-4, hist_cutoff=final_cutoff)
+    g_f, eigenvals = isnothing(couplings) ? photon_couplings(no_cavs, depha, gamma, dt, t_final; t_min=t_min) : couplings
 
     # dim 2: the dynamics conserve or lower the excitation number and start from one excitation, so no site
     # ever holds 2 photons
@@ -856,7 +901,7 @@ function capture_photon(no_cavs, depha, gamma, dt, t_final; progress=true, progr
     linkdims_hist = [linkdims(sys)]
     t_start = time()
     last_print = -Inf
-    # drho needs a numeric cutoff even when ρ itself is never truncated (cutoff = nothing)
+    # drho and cash_karppe need a numeric cutoff, so cutoff = nothing falls back to 1e-12 there
     ops = operator_builder(sys_sites, g_f, sqrt(gamma), depha/2)
     p_ = (sys_sites, ops, sqrt(gamma), depha, something(cutoff, 1e-12))
     h = dt_start      # proposed size of the next step
@@ -865,9 +910,8 @@ function capture_photon(no_cavs, depha, gamma, dt, t_final; progress=true, progr
         sys_, dt_, h = cash_karppe(sys, drho, t, min(h, t_stop - t); tol=tol, p_=p_, max_dt=dt*10, min_dt=min_dt)
         t += dt_
         sys = sys_/trace(sys_, sys_sites)
-        isnothing(cutoff) || truncate!(sys; cutoff=cutoff)
         push!(t_hist, t)
-        push!(linkdims_hist, linkdims(sys))
+        push!(linkdims_hist, linkdims(isnothing(hist_cutoff) ? sys : truncate(sys; cutoff=hist_cutoff)))
 
         #progress bar
         if progress && (time() - last_print >= progress_every || t >= t_stop)
@@ -876,6 +920,7 @@ function capture_photon(no_cavs, depha, gamma, dt, t_final; progress=true, progr
         end
     end
     progress && println()
+    isnothing(final_cutoff) || truncate!(sys; cutoff=final_cutoff)
 
     copy_sys = MPO(no_cavs)
     copy_sys[1] = sys[1] * delta(sys_sites[1], sys_sites[1]') * sys[2]
@@ -885,6 +930,44 @@ function capture_photon(no_cavs, depha, gamma, dt, t_final; progress=true, progr
     copy_sys /= trace(copy_sys, sys_sites[2:end])
 
     return copy_sys, sys_sites[2:end], eigenvals, (t_hist, linkdims_hist)
+end
+
+# The captured photon written down directly, with no time evolution: cavity i holds mode i with nᵢ photons, so
+#   ρ = p₀ |0…0⟩⟨0…0| + Σᵢ nᵢ |1ᵢ⟩⟨1ᵢ|,   p₀ = 1 - Σᵢ nᵢ,
+# which is the state capture_photon converges to once the emitter has decayed (spontaneous emission only: no
+# coherences between cavities, and none between vacuum and one photon). p₀ is the photon left in the emitter at
+# t_final plus the modes beyond no_cavs, which capture_photon passes out of the last cavity.
+# The MPO has χ = 2 on every bond, built exactly: link state 1 = "no photon to the left yet", 2 = "photon already
+# placed", so each site is |0⟩⟨0| (1 → 1 and 2 → 2) or nᵢ|1⟩⟨1| (1 → 2), and the right end weighs the all-vacuum
+# path by p₀.
+# Checked against capture_photon (t_min 1e-8, cutoff 1e-16, final_cutoff 1e-12, t_final 30, 5 cavities, depha 0.02):
+# trace distance 5.5e-7. At the default capture_photon settings the two differ by ~5e-5, from truncation error there.
+# Same arguments and returns as capture_photon's first three values (mpo, sites, eigenvals), with the same g2 call, so
+# it can replace capture_photon in the circuits. eigenvals: pass nᵢ (e.g. from photon_couplings) to skip g2.
+function create_photon_direct(no_cavs, depha, gamma, dt, t_final; eigenvals=nothing, t_min=1e-8)
+    n_i = isnothing(eigenvals) ? photon_couplings(no_cavs, depha, gamma, dt, t_final; t_min=t_min)[2] : eigenvals
+    length(n_i) >= no_cavs || error("create_photon_direct: $(length(n_i)) eigenvalues for $no_cavs cavities")
+    n_i = collect(n_i[1:no_cavs])
+    # g2's quadrature can put Σnᵢ just above 1 when nearly all the photon is in the modes kept (1 + 2e-7 at depha 0,
+    # grid 0.004): rescale to trace 1 then, as capture_photon normalises its state. More than 1e-4 over is an error.
+    sum(n_i) > 1 + 1e-4 && error("create_photon_direct: Σnᵢ = $(sum(n_i)) > 1")
+    sum(n_i) > 1 && (n_i ./= sum(n_i))
+    p0 = max(1 - sum(n_i), 0.0)
+
+    sites = siteinds("Qudit", no_cavs, dim=2)
+    l = [Index(2, "Link,l=$i") for i in 0:no_cavs]     # l[1] and l[end] are boundary indices, contracted below
+    ρ = MPO(no_cavs)
+    for i in 1:no_cavs
+        W = zeros(ComplexF64, 2, 2, 2, 2)                # (left link, right link, s', s)
+        W[1, 1, 1, 1] = 1.0                              # no photon yet:            |0⟩⟨0|
+        W[2, 2, 1, 1] = 1.0                              # photon already placed:    |0⟩⟨0|
+        W[1, 2, 2, 2] = n_i[i]                           # photon in this cavity: nᵢ |1⟩⟨1|
+        ρ[i] = ITensor(W, l[i], l[i+1], sites[i]', sites[i])
+    end
+    ρ[1] *= onehot(l[1] => 1)
+    ρ[no_cavs] *= ITensor(ComplexF64[p0, 1.0], l[no_cavs+1])
+
+    return ρ, sites, n_i
 end
 
 ##### Bell state generator as a 2 layer PEPS (moved from Code/BellState_PEPS.jl) #####

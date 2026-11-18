@@ -5,15 +5,16 @@
 #   3. K, K†, L₀, L₀† as MPOs (operator_builder) and dρ/dt (drho)
 #   4. adaptive Cash-Karp time evolution of emitter + cavities (cash_karppe / k_gen)
 #   5. trace out the emitter -> photon state in the cavities, compared against the g2 mode occupations
+#   6. τ sweep: sections 2-5 for several pulse widths plus the undriven emitter, compared in one figure
 # The emitter starts in the ground state and is excited by a Gaussian pulse Ω(t) (σ₊ + σ₋)/2, in both g2 and the MPO.
-# Run it top to bottom in the REPL, or include it.
+# Run it top to bottom in the REPL, or include it. For only the sweep, run section 1 and then section 6.
 ###
 
 using QuantumOptics, LinearAlgebra, Interpolations, Plots
 using ITensors, ITensorMPS
 using KrylovKit: eigsolve
 import Optim
-using PrettyTables
+using PrettyTables, Printf, DelimitedFiles
 using MPOFuncs      # trace, print_progress, Cash-Karp tableau, and the "Ground"/"Excite1"/"Sz" Qudit ops
 
 ########################################################
@@ -27,7 +28,10 @@ dt_g2 = dt / 5      # grid step for the couplings after the pulse (as in photon_
 no_cavs = 4
 Δ = 0.0             # emitter detuning
 ε_res = 1e-10       # mode j is only resolved once it has carried ε_res of its photon
+# Gaussian pulse width (standard deviation); 0.01 is 10 ps for a 1 ns lifetime
+τ = 0.05 # tru also 5 times as much
 
+ode_tol = 1e-8      # abstol and reltol of the QuantumOptics solves in g2
 cutoff = 1e-12      # truncation of ρ after each step and inside drho
 tol = 1e-4          # Cash-Karp per-step error tolerance
 dt_start = 1e-5     # first step tried (couplings diverge as 1/√t at t = 0)
@@ -41,10 +45,8 @@ basis = SpinBasis(1//2)
 a = sigmam(basis)
 at = sigmap(basis)
 
-# 10 picoseconds
-# Gaussian drive H_dr(t) = Ω(t) (σ₊ + σ₋)/2, centred at t0 with standard deviation τ.
+# Gaussian drive H_dr(t) = Ω(t) (σ₊ + σ₋)/2, centred at t0 with standard deviation τ (set in section 1).
 # Pulse area ∫Ω dt = Ω0·τ·√(2π), so Ω0 = π/(τ√(2π)) is a π-pulse.
-τ = 0.05 # tru also 5 times as much
 t0 = 5*τ
 Ω0 = π / (τ*sqrt(2π))     # starting guess, optimised below
 
@@ -70,7 +72,7 @@ corel_m = zeros(ComplexF64, t_size, t_size)
 # during it: the peak rewards over-rotated pulses that reach ~1 mid-pulse and are then driven back down.
 function excitation(Ω0_)
     H_ = TimeDependentSum(Δ => at*a, (t -> Ω0_ * exp(-(t-t0)^2 / (2*τ^2)) / 2) => at + a)
-    _, ρs = timeevolution.master_dynamic([0.0, t0 + 5τ], ρ₀, H_, J; dtmax=τ/10)
+    _, ρs = timeevolution.master_dynamic([0.0, t0 + 5τ], ρ₀, H_, J; dtmax=τ/10, abstol=ode_tol, reltol=ode_tol)
     return real(QuantumOptics.expect(at*a, ρs[end]))
 end
 res = Optim.optimize(x -> -excitation(x), 0.5Ω0, 1.5Ω0)    # Brent's method on a bracket around the π-pulse
@@ -81,11 +83,11 @@ excitation(Ω0)
 H = TimeDependentSum(Δ => at*a, (t -> Ω(t)/2) => at + a)
 
 # dtmax = τ so the adaptive solver can't step over the pulse
-tout, ρt_master = timeevolution.master_dynamic(t_list, ρ₀, H, J; dtmax=τ)
+tout, ρt_master = timeevolution.master_dynamic(t_list, ρ₀, H, J; dtmax=τ, abstol=ode_tol, reltol=ode_tol)
 # Quantum regression: ⟨σ₊(tⱼ)σ₋(tᵢ)⟩ = Tr[σ₊ ρₐ(tⱼ)], with ρₐ evolved from σ₋ρ(tᵢ) at tᵢ under the same H.
 # H depends on absolute time, so each evolution starts at tᵢ (timecorrelations.correlation assumes constant H).
 for i=1:t_size-1
-    _, ρa = timeevolution.master_dynamic(t_list[i:end], a*ρt_master[i], H, J; dtmax=τ)
+    _, ρa = timeevolution.master_dynamic(t_list[i:end], a*ρt_master[i], H, J; dtmax=τ, abstol=ode_tol, reltol=ode_tol)
     corel_m[i,i:end] = QuantumOptics.expect(at, ρa)
 end
 # last diagonal entry is the population left in the emitter at t_fin
@@ -338,8 +340,10 @@ n_cav = [real(MPOFuncs.measure_a(photon, photon_sites, i)) for i in 1:no_cavs]
 [n_cav eigenvals]
 sum(n_cav), sum(eigenvals)
 
-# Fock-level populations ⟨n|ρᵢ|n⟩ of each cavity's reduced state, n = 0, 1, 2 (other cavities traced out)
+# Fock-level populations ⟨n|ρᵢ|n⟩ of each cavity's reduced state, n = 0, 1, 2 (other cavities traced out).
+# Levels the site doesn't have are 0 (capture_photon's undriven cavities are 2-level).
 function level_pop(rho, sites, i, n)
+    n < dim(sites[i]) || return 0.0
     P = ITensor(1.0)
     for k in eachindex(sites)
         proj = k == i ? onehot(sites[k]' => n+1) * onehot(sites[k] => n+1) : delta(sites[k], sites[k]')
@@ -360,4 +364,99 @@ for n in 0:2
     scatter!(p_lev, 1:no_cavs, max.(pops[:, n+1], 1e-16); color=lev_cols[n+1], ms=7, msw=0, label="|$n⟩")
 end
 p_lev
+
+########################################################
+# 6. τ sweep: cavity populations for several pulse widths vs the undriven emitter
+# With run_sweep = true, sections 2-5 are re-run for each τ in τ_list (taken from this file's own text, so always the
+# code above), then MPOFuncs.capture_photon gives the undriven reference (emitter starts excited, no pulse; its g2
+# uses QuantumOptics' default tolerances). The results go to sweep_dir. The figure is always drawn from the saved
+# files, so with run_sweep = false it is just redrawn. The settings below replace section 1's, and after a sweep the
+# globals of sections 2-5 hold the last τ. Run section 1 first.
+
+run_sweep = false
+τ_list = [0.01, 0.05, 0.1]
+no_cavs = 10
+t_fin = 10.0        # e^-10 of the excitation is left in the emitter
+ode_tol = 1e-10
+cutoff = 1e-12
+tol = 1e-5
+sweep_tag = "deph$(deph)_cavs$(no_cavs)_tfin$(t_fin)_cut$(cutoff)_tol$(tol)"
+repo_dir = normpath(joinpath(dirname(pathof(MPOFuncs)), ".."))
+sweep_dir = joinpath(repo_dir, "Data", "PhotonGenDriving", sweep_tag)
+
+if run_sweep
+    mkpath(sweep_dir)
+    this_file = joinpath(repo_dir, "Code", "Ch2_Code", "PhotonGenDriving.jl")
+    src = readlines(this_file)
+    sections_2to5 = join(src[findfirst(startswith("# 2. Couplings"), src):findfirst(startswith("# 6. τ sweep"), src)-2], "\n")
+    for τs in τ_list
+        global τ = τs
+        println("\n==== τ = $τ")
+        include_string(Main, sections_2to5, this_file)
+        # columns: |0⟩ |1⟩ |2⟩ ⟨n⟩ nᵢ (g2);  run info: Ω0, Σ⟨n⟩, Σnᵢ, final χ, peak χ, rejected steps
+        writedlm(joinpath(sweep_dir, "tau$(τ).csv"), [pops n_cav eigenvals], ',')
+        writedlm(joinpath(sweep_dir, "tau$(τ)_info.csv"),
+                 [Ω0 sum(n_cav) sum(eigenvals) maxlinkdim(photon) maximum(maximum.(linkdims_hist)) n_rejected], ',')
+        GC.gc()
+    end
+    println("\n==== undriven")
+    photon_u, sites_u, eig_u, (t_hist_u, ld_hist_u) = capture_photon(no_cavs, deph, gamma, dt, t_fin; cutoff=cutoff,
+                                                                      tol=tol, progress=false)
+    pops_u = [level_pop(photon_u, sites_u, i, n) for i in 1:no_cavs, n in 0:2]
+    n_u = [real(MPOFuncs.measure_a(photon_u, sites_u, i)) for i in 1:no_cavs]
+    writedlm(joinpath(sweep_dir, "undriven.csv"), [pops_u n_u eig_u], ',')
+    writedlm(joinpath(sweep_dir, "undriven_info.csv"),
+             [NaN sum(n_u) sum(eig_u) maxlinkdim(photon_u) maximum(maximum.(ld_hist_u)) NaN], ',')
+end
+
+# Figure: one-photon and two-photon population of each cavity, per case, with the value written up from each marker
+sweep_cases = [("undriven", "undriven"); [("τ = $τs", "tau$(τs)") for τs in τ_list]]
+if all(isfile(joinpath(sweep_dir, f * ".csv")) for (_, f) in sweep_cases)
+    sw_data = [readdlm(joinpath(sweep_dir, f * ".csv"), ',') for (_, f) in sweep_cases]
+    sw_info = [readdlm(joinpath(sweep_dir, f * "_info.csv"), ',') for (_, f) in sweep_cases]
+    nc = size(sw_data[1], 1)
+    # τ is ordered, so one blue ramp light -> dark; the undriven reference is neutral gray. Marker shape repeats identity.
+    blue_ramp = [colorant"#86b6ef", colorant"#6da7ec", colorant"#5598e7", colorant"#3987e5", colorant"#2a78d6",
+                 colorant"#256abf", colorant"#1c5cab", colorant"#184f95", colorant"#104281"]
+    ramp_idx = length(τ_list) == 1 ? [5] : round.(Int, range(1, length(blue_ramp), length=length(τ_list)))
+    sw_cols = [colorant"#8a8a85"; blue_ramp[ramp_idx]]
+    sw_shapes = [:diamond, :circle, :utriangle, :rect, :pentagon, :hexagon, :star5][mod1.(1:length(sweep_cases), 7)]
+    sw_offs = range(-0.25, 0.25, length=length(sweep_cases))
+    floor_pop = 1e-12      # negative (noise) values are drawn here; their labels give the actual value
+
+    # col: 2 = |1⟩, 3 = |2⟩. skip_undriven for |2⟩, which is exactly 0 without a drive (single excitation).
+    function sweep_panel(col, title; skip_undriven=false)
+        ks = skip_undriven ? (2:length(sweep_cases)) : (1:length(sweep_cases))
+        ys = [max.(sw_data[k][:, col], floor_pop) for k in ks]
+        p = plot(title=title, xlabel="cavity", ylabel="population", yscale=:log10, xticks=1:nc, grid=:y,
+                 gridalpha=0.15, legend=:topright, xlims=(0.6, nc + 0.4),
+                 ylims=(minimum(minimum.(ys)) / 3, maximum(maximum.(ys)) * 300))
+        for (k, y) in zip(ks, ys)
+            plot!(p, (1:nc) .+ sw_offs[k], y; color=sw_cols[k], lw=1, marker=sw_shapes[k], ms=6, msw=0,
+                  label=sweep_cases[k][1])
+            for i in 1:nc
+                v = sw_data[k][i, col]
+                lab = v >= 0.1 ? @sprintf("%.4f", v) : @sprintf("%.1e", v)
+                annotate!(p, i + sw_offs[k], y[i] * 1.4, text(lab, 6, :left, colorant"#3d3d3a"; rotation=90))
+            end
+        end
+        return p
+    end
+    p_sw1 = sweep_panel(2, "One-photon population ⟨1|ρᵢ|1⟩")
+    p_sw2 = sweep_panel(3, "Two-photon population ⟨2|ρᵢ|2⟩ (undriven: exactly 0)"; skip_undriven=true)
+    p_sweep = plot(p_sw1, p_sw2; layout=(2, 1), size=(250 + 150nc, 1250), left_margin=8Plots.mm,
+                   bottom_margin=6Plots.mm, top_margin=4Plots.mm, plot_titlevspan=0.05,
+                   plot_title="Cavity Fock populations, deph = $deph, $nc cavities, t_fin = $t_fin, cutoff = $cutoff, " *
+                              "tol = $tol: Gaussian π-pulse width τ vs undriven")
+    savefig(p_sweep, joinpath(repo_dir, "Plots", "driven_tau_cavity_pops_$(sweep_tag).png"))
+    display(p_sweep)
+
+    for (k, (name, _)) in enumerate(sweep_cases)
+        Ω0_k, nsum, eigsum, χ_fin, χ_peak, nrej = sw_info[k]
+        println("\n", name, "   Ω0 = ", round(Ω0_k, sigdigits=5), "   Σ⟨n⟩ = ", round(nsum, sigdigits=6),
+                "   Σnᵢ (g2) = ", round(eigsum, sigdigits=6), "   χ final / peak = ", Int(χ_fin), " / ", Int(χ_peak))
+        pretty_table(sw_data[k][:, 1:5]; header=["|0⟩", "|1⟩", "|2⟩", "⟨n⟩", "nᵢ (g2)"],
+                     row_labels=["cavity $i" for i in 1:nc], formatters=ft_printf("%.3e"))
+    end
+end
 

@@ -82,6 +82,14 @@ function analyse(data_dir, dep)
     return (; dep, prob, fidel, xx, zz, yy, errs, λ, V=sum(λ.^2))
 end
 
+# Analytic fidelity F = (1 + V + V² + Q)/(6 - 2V), with V = Σnᵢ², Q = Σnᵢ⁴. F increases with Q, so the bounds are
+# the extreme values of Q at fixed V (derivation in the "Analytic fidelity and its bounds" cell of Ch1.ipynb):
+#   F_up:   Q ≤ (Σnᵢ²)² = V². Reached only at V = 1; approached by one mode holding √V and the rest spread thinly.
+#   F_down: two modes, n = (a, 1-a), Q = V² - (1-V)²/2. A lower bound because V² - Q = 2Σ_{i<j}nᵢ²nⱼ² ≤
+#           2(Σ_{i<j}nᵢnⱼ)² = (1-V)²/2. Tight only for V ≥ 1/2; below V ≈ 0.41 Q ≥ 0 or Q ≥ V³ is stronger.
+# The Q term looks like it counts all four photons sharing any one mode (a mode-agnostic fidelity), whereas fidel is the
+# overlap with ideal_bell (the Bell state with both photons in mode 1) on a photon kept to the NO_CAVS captured modes,
+# so the analytic - numeric gap also includes photon weight outside mode 1.
 F_exact(r) = (1 + r.V + r.V^2 + sum(r.λ.^4)) / (6 - 2r.V)
 F_up(V) = (1 + V + 2V^2) / (6 - 2V)
 F_down(V) = (1 + 4V + 3V^2) / (12 - 4V)

@@ -12,3 +12,19 @@ SignificantCorrelation_N13.csv
 SignificantCorrelation_N15.csv
 fusion_ideal.pdf
 Project.toml
+
+# PEPS / photon caches written by Ch1.ipynb (hundreds of MB, regenerated on demand)
+Data/BellState_grid/
+Data/GHZ_grid/
+Data/BellState_driven/
+
+# MPO evolution caches (e.g. Data/DrivenPhoton/mpo_*.jld2), regenerated on demand
+*mpo*.jld2
+
+# GHZ tester caches and boundary-MPS results
+Data/GHZ_tester/
+res_bmps_*.jld2
+
+# Driven-photon / ODE reference caches
+drv_*.jld2
+ode_*.jld2

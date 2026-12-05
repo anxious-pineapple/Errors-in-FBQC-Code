@@ -4,8 +4,11 @@ using ITensors: @OpName_str, @SiteType_str   # no longer exported by ITensors �
 using ITensors, ITensorMPS, Integrals, QuantumOptics, LinearAlgebra, Interpolations, DifferentialEquations, SparseArrays
 using KrylovKit: eigsolve
 using TensorOperations   # backend for ITensors.optimal_contraction_sequence (Bell state PEPS)
+import Optim             # drive amplitude in driven_couplings
 export beamsplitter!, swap_nextsite!, swap_ij!, trace, measure_corel, measure_a, g_34, g2, cash_karppe, capture_photon,
-       photon_couplings, create_photon_direct
+       photon_couplings, create_photon_direct, driven_couplings, capture_photon_driven, driven_photon_fock,
+       bell_grid_init, bell_grid_circuit!, bell_grid_herald, bell_grid_measure, bell_grid_op, bell_grid_results,
+       ghz_grid_init, ghz_grid_circuit!, ghz_grid_herald, ghz_grid_measure, ghz_grid_measure_bmps, ghz_grid_results, ghz_ideal_signs
 # export ITensors, beamsplitter!, drho, trace, measure_corel, measure_a, g_34, g2, cash_karppe, cash_karppe_evolve
 
 #= ===================================== EVOLUTION FUNCTIONS: OVERVIEW =====================================
@@ -55,6 +58,13 @@ Pipeline: g2 -> gᵢ(t) couplings  ->  drho gives dρ/dt  ->  cash_karppe takes 
    create_photon_direct      Same arguments and (mpo, sites, eigenvals) as capture_photon, but no evolution: ρ =
                              p₀|0⟩⟨0| + Σ nᵢ|1ᵢ⟩⟨1ᵢ| from g2's nᵢ, χ = 2 on every bond. The state capture_photon
                              converges to (spontaneous emission only); eigenvals= skips g2.            NEW
+   Driven photon (emitter in the ground state, Gaussian π-pulse of width τ; from PhotonGenDriving.jl):
+   driven_couplings          g2 for the driven emitter (fine grid through the pulse, optimised Ω0) -> couplings.
+   capture_photon_driven     MPO evolution as capture_photon, qutrit cavities, drive in operator_builder(H_t=).
+                             Slow: 2.8 h for 10 cavities (χ ~ 20).                                   REFERENCE
+   driven_photon_fock        Same equation evolved exactly as a dense ρ in the ≤ nmax-excitation subspace (~1.5 min
+                             for 10 cavities), then written as an MPO. Matches g2's nᵢ to 1e-7.       IN USE
+                             Also returns each cavity's 0/1/2 populations; build_mpo=false skips the MPO.
 
 5. Progress display
    print_progress          One-line bar redrawn in place: t/t_final, dt, χ, elapsed, ETA.
@@ -66,6 +76,19 @@ Pipeline: g2 -> gᵢ(t) couplings  ->  drho gives dρ/dt  ->  cash_karppe takes 
    peps_measure            Tr(meas ρ) from the per-mode pieces (meas = nothing: success probability).
    ideal_bell, error_bell, op_gen, stabalizer_gen   Ideal/Pauli-errored Bell state and stabilisers as MPOs.
    peps_zipper, beamsplitter_peps_tensor_linear!/nonlinear!, detect_1100_anymode   Helpers.
+
+7. Bell state generator on a PEPS grid (rows = 4 signal photons + 4 ancillas, columns = cavity modes, no swaps)
+   bell_grid_init          8 x n grid: 4 copies of the photon MPO (its own dim: 2, or 3 for a driven photon) along
+                           rows 1-4, ground ancillas (dim 3).
+   bell_grid_circuit!      Hadamard beamsplitters inside every column (columns run in parallel threads).
+   bell_grid_herald        1100 detection over all modes -> (signal tensors, one ancilla block per column).
+   bell_grid_measure       Tr(O P ρ) column by column (O = nothing: heralding probability).
+   bell_grid_op, bell_grid_results   Mode-summed logical II/XX/YY/ZZ; probability, stabilisers, error weights.
+
+8. GHZ state generator on a cylindrical PEPS grid (2n signal rails + 2n ancillas, all dim 3; periodic in rails)
+   ghz_grid_init, ghz_grid_circuit!, ghz_grid_herald   As the Bell grid (herald: one tensor per ancilla link pair).
+   ghz_grid_measure        Tr(O P ρ) going round each column's ring (op from bell_grid_op).
+   ghz_group, ghz_ideal_signs, ghz_grid_results   Stabiliser group, its signs on the ideal state, error weights.
 ========================================================================================================== =#
 
 
@@ -718,7 +741,8 @@ end
 # placed, 3 = done (one-site terms go straight 1 -> 3). L₀ = √γ c + Σ gᵢaᵢ is the same with states 1, 2 only.
 # post = K† since post_term is the adjoint of pre_term term by term.
 # Returns ops(t) -> (pre, post, L_0, L_0d).
-function operator_builder(sites, g_f, rg, κ)
+# H_t: optional emitter Hamiltonian, t -> matrix on site 1 (the drive in capture_photon_driven); nothing = none
+function operator_builder(sites, g_f, rg, κ; H_t=nothing)
     n = length(sites)
     mat(name, s) = array(op(name, s), s', s)
     Id = [mat("I", s) for s in sites]
@@ -754,6 +778,7 @@ function operator_builder(sites, g_f, rg, κ)
             if k == 1
                 W[1, 2, :, :] = rg * A[1]
                 W[1, 3, :, :] = rg^2 * AdA + κ * Id[1]
+                isnothing(H_t) || (W[1, 3, :, :] += 2im * H_t(t))   # K = -½[2iH + …]
                 V[1, 2, :, :] = rg * A[1]
             else
                 gk = g[k-1]
@@ -968,6 +993,268 @@ function create_photon_direct(no_cavs, depha, gamma, dt, t_final; eigenvals=noth
     ρ[no_cavs] *= ITensor(ComplexF64[p0, 1.0], l[no_cavs+1])
 
     return ρ, sites, n_i
+end
+
+##### Driven photon: emitter excited by a Gaussian π-pulse (from Code/Ch2_Code/PhotonGenDriving.jl) #####
+#-------------------------------------------------------------------------
+# Same pipeline as capture_photon, but the emitter starts in the ground state and is excited by
+#   H(t) = Δ c†c + Ω(t)/2 (c + c†),   Ω(t) = Ω0 exp(-(t - t0)²/2τ²),   t0 = 5τ,
+# both in the correlation function (g2 part) and in the MPO evolution. Ω0 is optimised for the largest population
+# left once the pulse is over (slightly above a π-pulse, since the emitter decays during it). The photon then has a
+# vacuum part (imperfect excitation) and a 2-photon part (re-excitation after an emission during the pulse), so the
+# cavities are qutrits. τ = 0.01 is 10 ps for a 1 ns lifetime.
+
+# Quadrature on a piecewise-uniform grid: 4th-order rule (exact for cubics) on each uniform piece, one-sided at the
+# ends of each piece, stencils never crossing the junction (a cubic across a step-size jump gives negative weights,
+# which break √w). rules[k] = (indices, weights) for interval k.
+function piece_rule(n, h, k)
+    k == 1   ? (1:4, [9, 19, -5, 1] .* h/24) :
+    k == n-1 ? (n:-1:n-3, [9, 19, -5, 1] .* h/24) :
+               (k-1:k+2, [-1, 13, 13, -1] .* h/24)
+end
+function cumul_int_rules(y, rules)
+    I = zeros(eltype(y), length(y))
+    for (k, (idx, c)) in enumerate(rules)
+        I[k+1] = I[k] + sum(c .* y[idx])
+    end
+    return I
+end
+function quad_weights_rules(n, rules)
+    w = zeros(n)
+    for (idx, c) in rules
+        w[idx] .+= c
+    end
+    return w
+end
+
+# Couplings for the driven emitter. Grid: step τ/10 through the pulse [0, t0 + 5τ], dt_g2 after it.
+# Returns (gv_f, eigenvals, Ω, t_pulse, Ω0): the cavity couplings, mode photon numbers, the pulse Ω(t), the end of
+# the pulse window, and the optimised amplitude.
+function driven_couplings(no_cavs, deph, gamma, τ, t_fin, dt_g2; Δ=0.0, ε_res=1e-10, ode_tol=1e-10, Ω0=nothing)
+    basis = SpinBasis(1//2)
+    a = sigmam(basis)
+    at = sigmap(basis)
+    # D[√κ σz] damps the coherence at 2κ since σz² = I, so κ = deph/2 gives a dephasing rate of deph
+    J = [sqrt(gamma)*a, sqrt(deph/2)*sigmaz(basis)]
+    t0 = 5τ
+    t_pulse = t0 + 5τ
+    dt_fine = τ / 10
+    r_fine = range(0, t_pulse; length=round(Int, t_pulse/dt_fine) + 1)
+    r_coarse = range(t_pulse, t_fin; length=round(Int, (t_fin - t_pulse)/dt_g2) + 1)
+    n_fine = length(r_fine)
+    t_list = [r_fine; r_coarse[2:end]]
+    t_size = length(t_list)
+    ρ₀ = dm(spindown(basis))     # emitter in the ground state (spinup is the excited state)
+
+    Hof(Ω0_) = TimeDependentSum(Δ => at*a, (t -> Ω0_ * exp(-(t-t0)^2 / (2*τ^2)) / 2) => at + a)
+    function excitation(Ω0_)
+        _, ρs = timeevolution.master_dynamic([0.0, t_pulse], ρ₀, Hof(Ω0_), J; dtmax=τ/10, abstol=ode_tol, reltol=ode_tol)
+        return real(QuantumOptics.expect(at*a, ρs[end]))
+    end
+    if isnothing(Ω0)
+        Ωπ = π / (τ*sqrt(2π))     # π-pulse: ∫Ω dt = Ω0 τ √(2π) = π
+        Ω0 = Optim.minimizer(Optim.optimize(x -> -excitation(x), 0.5Ωπ, 1.5Ωπ))
+    end
+    H = Hof(Ω0)
+
+    # quantum regression: ⟨σ₊(tⱼ)σ₋(tᵢ)⟩ = Tr[σ₊ ρₐ(tⱼ)], ρₐ evolved from σ₋ρ(tᵢ) at tᵢ under the same (time-dependent) H
+    corel_m = zeros(ComplexF64, t_size, t_size)
+    _, ρt = timeevolution.master_dynamic(t_list, ρ₀, H, J; dtmax=τ, abstol=ode_tol, reltol=ode_tol)
+    for i=1:t_size-1
+        _, ρa = timeevolution.master_dynamic(t_list[i:end], a*ρt[i], H, J; dtmax=τ, abstol=ode_tol, reltol=ode_tol)
+        corel_m[i, i:end] = QuantumOptics.expect(at, ρa)
+    end
+    corel_m[t_size, t_size] = real(QuantumOptics.expect(at*a, ρt[end]))
+    corel_m = corel_m + corel_m' - Diagonal(diag(corel_m))
+
+    rules = [[piece_rule(n_fine, step(r_fine), k) for k in 1:n_fine-1];
+             [(idx .+ (n_fine-1), c) for (idx, c) in (piece_rule(length(r_coarse), step(r_coarse), k) for k in 1:length(r_coarse)-1)]]
+    sw = sqrt.(quad_weights_rules(t_size, rules))
+    Cw = Hermitian(sw .* corel_m .* sw')
+    vals, vecs, info = eigsolve(Cw, ones(ComplexF64, t_size), no_cavs, :LR;
+                                ishermitian=true, tol=1e-12, krylovdim=max(30, 2no_cavs + 10))
+    info.converged < no_cavs && @warn "driven_couplings: only $(info.converged) of $no_cavs modes converged"
+    eigenvals = max.(real.(vals[1:no_cavs]), 0.0)
+    eigens = reduce(hcat, vecs[1:no_cavs]) ./ sw
+
+    # virtual-cavity chain in closed form (as in g2). The modes start with the pulse, not at t = 0, so gⱼ is stored
+    # directly (no √t factor); before mode j has carried ε_res of its photon, gⱼ = 0 and the later modes are 0.
+    V = copy(eigens)
+    gv_f = [;]
+    for j=1:no_cavs
+        u = V[:, j]
+        N = cumul_int_rules(abs2.(u), rules)
+        k0 = findfirst(N .> ε_res)
+        k0 === nothing && error("driven_couplings: mode $j never exceeds ε_res = $ε_res")
+        r = k0:t_size
+        G = zeros(ComplexF64, t_size)
+        G[r] = -conj.(u[r]) ./ sqrt.(N[r])
+        for i=j+1:no_cavs
+            overlap = cumul_int_rules(conj.(u) .* V[:, i], rules)
+            V[r, i] .-= u[r] .* overlap[r] ./ N[r]
+            V[1:k0-1, i] .= 0.0
+        end
+        # one spline per uniform piece; both pass through the grid point at t_pulse, so gⱼ is continuous there
+        G_fine = cubic_spline_interpolation(r_fine, G[1:n_fine]; extrapolation_bc=Line())
+        G_coarse = cubic_spline_interpolation(r_coarse, G[n_fine:end]; extrapolation_bc=Line())
+        push!(gv_f, t -> t <= t_pulse ? G_fine(t) : G_coarse(t))
+    end
+    Ω(t) = Ω0 * exp(-(t-t0)^2 / (2*τ^2))
+    return gv_f, eigenvals, Ω, t_pulse, Ω0
+end
+
+# The driven photon in no_cavs qutrit cavities (MPO), the emitter traced out. Steps of at most τ/2 during the pulse so
+# it can't be stepped over, then up to 10·dt; ρ is truncated at cutoff after each step (as PhotonGenDriving.jl).
+# Defaults are the PhotonGenDriving.jl τ-sweep settings. couplings: a driven_couplings output to reuse.
+# observe: called as observe(t, ρ, sites) at t = 0 and after every accepted step, ρ the full emitter + cavities MPO
+# (site 1 = emitter), e.g. to record populations over time. Must not change ρ.
+# Returns (photon, sites, eigenvals, (t_hist, linkdims_hist, Ω0)), like capture_photon.
+function capture_photon_driven(no_cavs, depha, gamma, τ, dt, t_final; Δ=0.0, ε_res=1e-10, ode_tol=1e-10, cutoff=1e-12,
+                               tol=1e-5, dt_start=1e-5, min_dt=1e-12, progress=true, progress_every=1.0,
+                               couplings=nothing, observe=nothing)
+    gv_f, eigenvals, Ω, t_pulse, Ω0 = isnothing(couplings) ?
+        driven_couplings(no_cavs, depha, gamma, τ, t_final, dt/5; Δ=Δ, ε_res=ε_res, ode_tol=ode_tol) : couplings
+    # emitter: 2 levels (the drive c + c† would otherwise excite a non-existent |2⟩); cavities: 0-2 photons
+    sys_sites = [siteind("Qudit", 1; dim=2); [siteind("Qudit", i; dim=3) for i in 2:no_cavs+1]]
+    c, cd = array(op("A", sys_sites[1]), sys_sites[1]', sys_sites[1]), array(op("Adag", sys_sites[1]), sys_sites[1]', sys_sites[1])
+    H_t(t) = Δ * (cd * c) + Ω(t)/2 * (c + cd)
+    ops = operator_builder(sys_sites, gv_f, sqrt(gamma), depha/2; H_t=H_t)
+    p_ = (sys_sites, ops, sqrt(gamma), depha, cutoff)
+    sys = MPO(sys_sites, repeat(["Ground",], no_cavs+1))
+
+    t, h = 0.0, dt_start
+    t_hist, linkdims_hist = [t], [linkdims(sys)]
+    isnothing(observe) || observe(t, sys, sys_sites)
+    t_start, last_print = time(), -Inf
+    while t < t_final
+        cap = t < t_pulse ? τ/2 : 10dt
+        sys_, dt_, h = cash_karppe(sys, drho, t, min(h, cap, t_final - t); tol=tol, p_=p_, max_dt=10dt, min_dt=min_dt)
+        t += dt_
+        sys = sys_ / trace(sys_, sys_sites)
+        truncate!(sys; cutoff=cutoff)
+        push!(t_hist, t)
+        push!(linkdims_hist, linkdims(sys))
+        isnothing(observe) || observe(t, sys, sys_sites)
+        if progress && (time() - last_print >= progress_every || t >= t_final)
+            print_progress(t, t_final, dt_, maxlinkdim(sys), t_start)
+            last_print = time()
+        end
+    end
+    progress && println()
+
+    photon = MPO(no_cavs)
+    photon[1] = sys[1] * delta(sys_sites[1], sys_sites[1]') * sys[2]
+    for i=2:no_cavs
+        photon[i] = deepcopy(sys[i+1])
+    end
+    photon_sites = sys_sites[2:end]
+    photon /= trace(photon, photon_sites)
+    return photon, photon_sites, eigenvals, (t_hist, linkdims_hist, Ω0)
+end
+
+# The driven photon from an exact density-matrix evolution in the few-excitation subspace, instead of the MPO
+# evolution of capture_photon_driven (same equation, same couplings). The dynamics only lose excitations, except for
+# the drive, and a 10 ps pulse rarely creates more than two, so emitter + cavities are kept to states with
+# ≤ nmax excitations in total (and ≤ 2 per cavity, the qutrit of the MPO): 286 states for 10 cavities at nmax = 3.
+# ρ is then a dense ~300 x 300 matrix, evolved by an adaptive ODE solver with no truncation (seconds, against hours
+# for the MPO evolution at χ ~ 20). The emitter is traced out and the cavity state written as an MPO from its
+# eigendecomposition, ρ = Σₖ λₖ|ψₖ⟩⟨ψₖ| (each ψₖ an MPS on the qutrit sites).
+# cutoff: truncation of the final MPO (relative, as truncate!). Returns (photon, sites, eigenvals, info) like
+# capture_photon_driven, info = (Ω0, populations of total photon number 0, 1, 2, … in the cavities, cav_pops),
+# cav_pops[i, n+1] = ⟨n|ρᵢ|n⟩ of cavity i. build_mpo=false skips the MPO (photon, sites = nothing): it is the slow,
+# memory-heavy part for long pulses (many eigenvectors of ρ), and the populations don't need it.
+function driven_photon_fock(no_cavs, depha, gamma, τ, dt, t_final; Δ=0.0, ε_res=1e-10, ode_tol=1e-10, nmax=3,
+                            reltol=1e-10, abstol=1e-13, cutoff=1e-12, couplings=nothing, sites=nothing,
+                            build_mpo=true)
+    gv_f, eigenvals, Ω, t_pulse, Ω0 = isnothing(couplings) ?
+        driven_couplings(no_cavs, depha, gamma, τ, t_final, dt/5; Δ=Δ, ε_res=ε_res, ode_tol=ode_tol) : couplings
+    # basis: (emitter e ∈ 0:1, cavity occupations n ∈ 0:2), total ≤ nmax
+    states = Vector{Vector{Int}}()
+    for e in 0:1, n in Iterators.product(ntuple(_ -> 0:2, no_cavs)...)
+        e + sum(n) <= nmax && push!(states, [e; collect(n)])
+    end
+    D = length(states)
+    idx = Dict(s => k for (k, s) in enumerate(states))
+    # lowering operator of mode q (1 = emitter, 1+i = cavity i) in this basis
+    function lower(q)
+        I_, J_, V_ = Int[], Int[], ComplexF64[]
+        for (k, s) in enumerate(states)
+            s[q] == 0 && continue
+            s2 = copy(s); s2[q] -= 1
+            push!(I_, idx[s2]); push!(J_, k); push!(V_, sqrt(s[q]))
+        end
+        return sparse(I_, J_, V_, D, D)
+    end
+    c = lower(1)
+    a = [lower(1 + i) for i in 1:no_cavs]
+    cd, ad = sparse(c'), [sparse(x') for x in a]
+    cdc = cd * c
+    Z = spdiagm(0 => ComplexF64[s[1] == 1 ? 1 : -1 for s in states])
+    Na = [ad[i] * a[i] for i in 1:no_cavs]
+    adc = [ad[i] * c for i in 1:no_cavs]
+    ada = Dict((i, j) => ad[i] * a[j] for i in 1:no_cavs for j in 1:i-1)
+    rg, κ = sqrt(gamma), depha / 2
+
+    # dρ/dt = Kρ + ρK† + L₀ρL₀† + κσzρσz,  L₀ = √γ c + Σᵢ gᵢ aᵢ,
+    # K = -½[2iH(t) + γ c†c + Σᵢ|gᵢ|²aᵢ†aᵢ + 2√γ Σᵢ gᵢ* aᵢ†c + 2 Σ_{i>j} gᵢ* gⱼ aᵢ†aⱼ + κ]   (as drho)
+    function f!(dρ, ρ, p, t)
+        g = [gv_f[i](t) for i in 1:no_cavs]
+        K = (2im * (Δ * cdc + Ω(t)/2 * (c + cd))) + gamma * cdc
+        L = rg * c
+        for i in 1:no_cavs
+            K += abs2(g[i]) * Na[i] + 2rg * conj(g[i]) * adc[i]
+            L += g[i] * a[i]
+            for j in 1:i-1
+                K += 2 * conj(g[i]) * g[j] * ada[(i, j)]
+            end
+        end
+        K = -0.5 * K
+        Kρ = K * ρ
+        dρ .= Kρ .+ Kρ' .+ (L * ρ) * L' .- κ .* ρ .+ κ .* (Z * ρ * Z)
+        return nothing
+    end
+    ρ = zeros(ComplexF64, D, D)
+    ρ[idx[zeros(Int, no_cavs + 1)], idx[zeros(Int, no_cavs + 1)]] = 1.0
+    # through the pulse with steps ≤ τ/10, then the rest
+    ρ = solve(ODEProblem(f!, ρ, (0.0, t_pulse)), Tsit5(); reltol=reltol, abstol=abstol, dtmax=τ/10,
+              save_everystep=false).u[end]
+    ρ = solve(ODEProblem(f!, ρ, (t_pulse, t_final)), Tsit5(); reltol=reltol, abstol=abstol, dtmax=10dt,
+              save_everystep=false).u[end]
+    ρ ./= tr(ρ)
+
+    # trace out the emitter
+    cstates = unique([s[2:end] for s in states])
+    cidx = Dict(s => k for (k, s) in enumerate(cstates))
+    ρc = zeros(ComplexF64, length(cstates), length(cstates))
+    for (k, s) in enumerate(states), (l, s2) in enumerate(states)
+        s[1] == s2[1] && (ρc[cidx[s[2:end]], cidx[s2[2:end]]] += ρ[k, l])
+    end
+    ρc = Hermitian((ρc + ρc') / 2)
+    pops = [real(sum(ρc[k, k] for (k, s) in enumerate(cstates) if sum(s) == N; init=0.0)) for N in 0:nmax]
+    # Fock-level populations of each cavity, the others traced out: cav_pops[i, n+1] = ⟨n|ρᵢ|n⟩, n = 0, 1, 2
+    cav_pops = zeros(no_cavs, 3)
+    for (k, s) in enumerate(cstates), i in 1:no_cavs
+        cav_pops[i, s[i] + 1] += real(ρc[k, k])
+    end
+    build_mpo || return nothing, nothing, eigenvals, (Ω0, pops, cav_pops)
+
+    # MPO from ρ = Σₖ λₖ|ψₖ⟩⟨ψₖ|
+    sites = isnothing(sites) ? siteinds("Qudit", no_cavs, dim=3) : sites
+    λ, U = eigen(ρc)
+    terms = MPO[]
+    for k in eachindex(λ)
+        λ[k] > 1e-16 || continue
+        T = ITensor(ComplexF64, sites...)
+        for (m, s) in enumerate(cstates)
+            abs(U[m, k]) > 0 && (T[(sites[i] => s[i] + 1 for i in 1:no_cavs)...] = U[m, k])
+        end
+        ψ = MPS(T, sites; cutoff=1e-16)
+        push!(terms, λ[k] * outer(ψ', ψ))
+    end
+    photon = +(terms...; cutoff=1e-16)
+    truncate!(photon; cutoff=cutoff)
+    photon /= trace(photon, sites)
+    return photon, sites, eigenvals, (Ω0, pops, cav_pops)
 end
 
 ##### Bell state generator as a 2 layer PEPS (moved from Code/BellState_PEPS.jl) #####
@@ -1251,6 +1538,521 @@ function stabalizer_gen(site_array)
     Stab_5 = apply( apply(Z_op12, X_op12) , apply(Z_op34, X_op34) )
 
     return Stab_3, Stab_4, Stab_5
+end
+
+##### Bell state generator on a PEPS grid (no swaps) #####
+#-------------------------------------------------------------------------
+# peps[r, m]: row r = photon, column m = cavity mode. Rows 1-4 are the 4 signal photons, each a copy of the photon
+# MPO (create_photon_direct or capture_photon, dim 2) with its bonds along the row. Rows 5-8 are the ancillas
+# (dim 3, ground state, no bonds). Every gate acts within one column (one mode), so the beamsplitters only add
+# bonds inside a column:
+#   signal k - ancilla k  (rows k, 4+k),  then ancillas 1-2, 3-4, 1-3, 2-4  (rows 5-6, 7-8, 5-7, 6-8).
+# Site dims: a signal only ever holds (part of) its own photon, so dim 2 is exact (dim 3 for a driven photon, which
+# has a 2-photon part; the signal-ancilla pair then holds ≤ 2 photons, still exact at dims (3, 3)). An ancilla can receive up to 4
+# photons, but the 1100 herald keeps ≤ 1 photon on each. A beamsplitter conserves the pair's photon number, so the
+# kept outcomes only come from pair states with ≤ 2 photons, which dim 3 holds exactly (the N ≥ 3 blocks it
+# truncates are projected out). Dim 3 is also exact for the first ancilla layer, whose pairs hold ≤ 2 photons.
+
+# Hadamard 50:50 BS, the beamsplitter_peps_tensor one: a† -> (a† + b†)/√2, b† -> (a† - b†)/√2. The op(...) of each
+# site uses that site's own dim, so it works for signal-ancilla (2, 3) and ancilla-ancilla (3, 3) pairs.
+function hadamard_bs(site1, site2)
+    H = op("A", site1) * op("Adag", site2) + op("Adag", site1) * op("A", site2)
+    H += op("N", site1) * op("I", site2) - op("I", site1) * op("N", site2)
+    H -= sqrt(2) * (op("N", site1) * op("I", site2) + op("I", site1) * op("N", site2))
+    return exp((-im * pi / sqrt(8)) * H)
+end
+
+# U ρ U† with U = hadamard_bs on the sites of peps[r1, m] and peps[r2, m] (or the gate U given, indices
+# (s1', s2', s1, s2)), then split back by an svd: the two tensors end up sharing one new bond, every other bond is
+# untouched.
+function bell_grid_bs!(peps, gsites, r1, r2, m; cutoff=1e-14, U=nothing)
+    s1, s2 = gsites[r1, m], gsites[r2, m]
+    U = isnothing(U) ? hadamard_bs(s1, s2) : U
+    keep = uniqueinds(peps[r1, m], peps[r2, m])
+    T = peps[r1, m] * peps[r2, m]
+    T = replaceinds(U' * T, [s1'', s2''] => [s1', s2'])
+    T = replaceinds(T, [s1', s2'] => [s1'', s2'']) * conj(U)
+    T = replaceinds(T, [s1', s2', s1'', s2''] => [s1, s2, s1', s2'])
+    u, s, v = svd(T, keep; cutoff=cutoff, lefttags="bs,r=$r1-$r2,m=$m")
+    peps[r1, m] = u
+    peps[r2, m] = s * v
+    return nothing
+end
+
+# The 8 x n grid before any gate: rows 1-4 copies of the photon MPO (fresh site and link indices, same tensors),
+# rows 5-8 ground-state ancillas. gsites[r, m] is the site index of peps[r, m].
+function bell_grid_init(mpo, sites)
+    n = length(sites)
+    links = linkinds(mpo)
+    peps = Matrix{ITensor}(undef, 8, n)
+    gsites = Matrix{Index{Int64}}(undef, 8, n)
+    for r in 1:4
+        new_s = [addtags(sim(s), "r=$r") for s in sites]
+        new_l = [addtags(sim(l), "r=$r") for l in links]
+        for m in 1:n
+            old, new = [sites[m], sites[m]'], [new_s[m], new_s[m]']
+            m > 1 && (push!(old, links[m-1]); push!(new, new_l[m-1]))
+            m < n && (push!(old, links[m]); push!(new, new_l[m]))
+            peps[r, m] = replaceinds(mpo[m], old => new)
+            gsites[r, m] = new_s[m]
+        end
+    end
+    for r in 5:8
+        a = siteinds("Qudit", n, dim=3; addtags="anc,r=$r")
+        for m in 1:n
+            peps[r, m] = op("Ground", a[m])
+            gsites[r, m] = a[m]
+        end
+    end
+    return peps, gsites
+end
+
+# The Bell state circuit on column m: signal-ancilla beamsplitters, then the ancilla network.
+function bell_grid_column!(peps, gsites, m; cutoff=1e-14)
+    for k in 1:4
+        bell_grid_bs!(peps, gsites, k, 4 + k, m; cutoff=cutoff)
+    end
+    for (a, b) in ((5, 6), (7, 8), (5, 7), (6, 8))
+        bell_grid_bs!(peps, gsites, a, b, m; cutoff=cutoff)
+    end
+    return nothing
+end
+
+# Run f(m) for every column in parallel threads, with BLAS single-threaded meanwhile. With BLAS threaded too, each
+# large SVD (driven photon: ~6500 x 6500) starts its own OpenBLAS threads inside every Julia thread, and that nesting
+# corrupted the PEPS now and then (2 of 9 driven Bell points: complex stabilisers, a negative error weight; the same
+# point recomputed was fine). Single-threaded BLAS inside a threaded loop is the safe combination.
+function threaded_columns(f, ncols)
+    nb = BLAS.get_num_threads()
+    BLAS.set_num_threads(1)
+    try
+        Threads.@threads for m in 1:ncols
+            f(m)
+        end
+    finally
+        BLAS.set_num_threads(nb)
+    end
+    return nothing
+end
+
+# Whole circuit: the columns are independent, so they run in parallel (threads).
+function bell_grid_circuit!(peps, gsites; cutoff=1e-14)
+    threaded_columns(m -> bell_grid_column!(peps, gsites, m; cutoff=cutoff), size(peps, 2))
+    return peps
+end
+
+# 1100 herald over all modes: ancillas 1 and 2 (rows 5, 6) each see exactly one photon in total, ancillas 3 and 4
+# (rows 7, 8) none. Rows 5, 6 carry a counter along the row (state 1 = no photon seen yet, 2 = one seen), so
+# Tr_anc(P ρ) is one block per column. Returns the signal tensors (tops = peps[1:4, :], site indices open) and
+# those blocks (bonds to the column's signal tensors, counter links to the neighbouring columns).
+bell_grid_herald(peps, gsites) = grid_herald(peps, gsites, 1:4, (5, 6), (7, 8))
+
+# Herald on any grid: rows one_rows each see exactly one photon over all modes, rows zero_rows none; the signal
+# rows sig_rows are returned as tops. block = true: the heralded rows of each column contracted into one block
+# (bottoms[m], see bell_grid_herald). block = false: each heralded row kept as its own tensor with the projector
+# absorbed (anc[r, m] for the heralded rows r), for grids where one block per column would be too big (GHZ).
+function grid_herald(peps, gsites, sig_rows, one_rows, zero_rows; block=true)
+    n = size(peps, 2)
+    c = [[Index(2, "herald,r=$r,c=$m") for m in 0:n] for r in one_rows]
+    bottoms = Vector{ITensor}(undef, n)
+    anc = Matrix{ITensor}(undef, size(peps)...)
+    for m in 1:n
+        ts = ITensor[]
+        for (j, r) in enumerate(one_rows)
+            a = gsites[r, m]
+            D = zeros(dim(a), dim(a), 2, 2)        # (a', a, counter in, counter out), diagonal in a
+            D[1, 1, 1, 1] = D[1, 1, 2, 2] = 1.0    # no photon here
+            D[2, 2, 1, 2] = 1.0                    # the one photon is detected in this mode
+            Dt = ITensor(D, a', a, c[j][m], c[j][m+1])
+            m == 1 && (Dt *= onehot(c[j][1] => 1))
+            m == n && (Dt *= onehot(c[j][n+1] => 2))
+            anc[r, m] = peps[r, m] * Dt
+            push!(ts, anc[r, m])
+        end
+        for r in zero_rows
+            anc[r, m] = peps[r, m] * op("Ground", gsites[r, m])
+            push!(ts, anc[r, m])
+        end
+        block && (bottoms[m] = contract(ts; sequence=ITensors.optimal_contraction_sequence(ts)))
+    end
+    return peps[collect(sig_rows), :], block ? bottoms : anc
+end
+
+# Mode-summed dual-rail Paulis on a rail pair (qubit q = rows 2q-1, 2q; |0⟩ = photon in the first rail),
+# sandwiched by the logical projector: P S P, P = exactly one photon in the pair over all modes. Without P, a rail
+# holding 2 photons (possible in the GHZ grid) would add non-logical terms (Z|2,0⟩ = 2|2,0⟩, X|2,0⟩ = √2|1,1⟩); on
+# the Bell grid every rail holds ≤ 1 photon, so P changes nothing there.
+# Each is a 2-state machine along the row (1 = photon not seen yet, 2 = seen): a mode tensor is A0 on 1->1 and
+# 2->2 and A1 on 1->2, so the row gives Σ_m A1(m) ⊗ A0(other modes), with
+#   A0 = |0,0⟩⟨0,0|                           the pair is empty at mode m
+#   A1 = the Pauli on the one-photon block of the pair at mode m: 'I' |10⟩⟨10| + |01⟩⟨01|, 'Z' |10⟩⟨10| - |01⟩⟨01|,
+#        'X' |10⟩⟨01| + |01⟩⟨10|, 'Y' -i|10⟩⟨01| + i|01⟩⟨10|
+# This is exactly P S P, since each Pauli keeps the photon in its temporal mode. 'I' alone is P, the weight in the
+# logical subspace.
+function bell_grid_pair_ops(kind, s1, s2)
+    k10, k01 = onehot(s1 => 2, s2 => 1), onehot(s1 => 1, s2 => 2)     # |1,0⟩, |0,1⟩ at this mode
+    kb(a, b) = prime(a) * dag(b)                                       # |a⟩⟨b|, indices (s1', s2', s1, s2)
+    A0 = op("Ground", s1) * op("Ground", s2)
+    kind == 'I' && return A0, kb(k10, k10) + kb(k01, k01)
+    kind == 'Z' && return A0, kb(k10, k10) - kb(k01, k01)
+    kind == 'X' && return A0, kb(k10, k01) + kb(k01, k10)
+    kind == 'Y' && return A0, -im * kb(k10, k01) + im * kb(k01, k10)
+    error("bell_grid_pair_ops: unknown kind $kind")
+end
+
+# P₁ ⊗ P₂ ⊗ ... for a string with one letter per qubit like "XX", "II" or "ZZI" (qubit q = signal rows 2q-1, 2q):
+# cols[m][q] is qubit q's operator tensor at column m (its two site indices, links to the neighbouring columns).
+# For bell_grid_measure and ghz_grid_measure.
+function bell_grid_op(paulis, gsites)
+    n = size(gsites, 2)
+    links = [[Index(2, "op,q=$q,l=$m") for m in 0:n] for q in eachindex(paulis)]
+    cols = Vector{Vector{ITensor}}(undef, n)
+    for m in 1:n
+        W = ITensor[]
+        for q in eachindex(paulis)
+            A0, A1 = bell_grid_pair_ops(paulis[q], gsites[2q-1, m], gsites[2q, m])
+            l, r = links[q][m], links[q][m+1]
+            Wq = A0 * onehot(l => 1) * onehot(r => 1) + A0 * onehot(l => 2) * onehot(r => 2) +
+                 A1 * onehot(l => 1) * onehot(r => 2)
+            m == 1 && (Wq *= onehot(l => 1))
+            m == n && (Wq *= onehot(r => 2))
+            push!(W, Wq)
+        end
+        cols[m] = W
+    end
+    return cols
+end
+
+# |Φ⟩⟨Φ| for the ideal Bell state with both photons in one mode, as ideal_bell: (|1010⟩ - |0101⟩)/√2 on the signal
+# rows of column `mode`, vacuum on every other column. A product over columns, so no links. For bell_grid_measure.
+function bell_grid_ideal_op(gsites; mode=1)
+    n = size(gsites, 2)
+    cols = Vector{ITensor}(undef, n)
+    for m in 1:n
+        s = gsites[1:4, m]
+        if m == mode
+            Φ = (onehot(s[1] => 2, s[2] => 1, s[3] => 2, s[4] => 1) - onehot(s[1] => 1, s[2] => 2, s[3] => 1, s[4] => 2)) / sqrt(2)
+            cols[m] = prime(Φ) * dag(Φ)
+        else
+            cols[m] = op("Ground", s[1]) * op("Ground", s[2]) * op("Ground", s[3]) * op("Ground", s[4])
+        end
+    end
+    return cols
+end
+
+# Tr(O P ρ) column by column, P the herald. op_cols from bell_grid_op; nothing gives Tr(P ρ), the heralding
+# probability. The running contraction only carries the bonds between neighbouring columns (4 signal links,
+# 2 herald counters, the operator links), so it is exact and cheap.
+function bell_grid_measure(tops, bottoms, gsites, op_cols=nothing)
+    val = ITensor(1.0)
+    for m in eachindex(bottoms)
+        ts = ITensor[val, bottoms[m]]
+        for k in 1:size(tops, 1)
+            s = gsites[k, m]
+            push!(ts, isnothing(op_cols) ? tops[k, m] * delta(s, s') : tops[k, m])
+        end
+        # Tr(Oρ) = Σ O[i,j] ρ[j,i]: transpose O's site indices (its links get primed too, the same in every column)
+        isnothing(op_cols) || append!(ts, [swapprime(w, 0 => 1) for w in (op_cols[m] isa ITensor ? [op_cols[m]] : op_cols[m])])
+        val = contract(ts; sequence=ITensors.optimal_contraction_sequence(ts))
+    end
+    return scalar(val)
+end
+
+# Everything measured on the heralded state: the heralding probability, then (divided by it) the stabilisers
+# II (= weight in the logical subspace), -XX, YY, ZZ (each +1 on the ideal (|1010⟩ - |0101⟩)/√2), and the
+# Bell-diagonal error weights p_E = ⟨Φ|E† ρ E|Φ⟩ with the temporal modes traced out. On a Bell state XI ≡ IX,
+# ZI ≡ IZ and XZ ≡ ZX ≡ IY (same state up to a phase), so there are 3 distinct errors plus "no error" (p_II, the
+# mode-agnostic fidelity), and 1 - II is the leakage out of the logical subspace.
+function bell_grid_results(tops, bottoms, gsites)
+    prob = real(bell_grid_measure(tops, bottoms, gsites))
+    ev(p) = bell_grid_measure(tops, bottoms, gsites, bell_grid_op(p, gsites)) / prob
+    vals = Dict(p => ev(p) for p in ("II", "XX", "YY", "ZZ"))
+    # the expectation values of Hermitian operators are real: a sizeable imaginary part means a corrupted PEPS
+    max_imag = maximum(abs(imag(v)) for v in values(vals))
+    max_imag > 1e-8 && @warn "bell_grid_results: complex expectation values" vals
+    II, Sx, Sy, Sz = real(vals["II"]), -real(vals["XX"]), real(vals["YY"]), real(vals["ZZ"])
+    F_mode1 = real(bell_grid_measure(tops, bottoms, gsites, bell_grid_ideal_op(gsites))) / prob
+    return Dict("prob" => prob, "II" => II, "-XX" => Sx, "YY" => Sy, "ZZ" => Sz, "F_mode1" => F_mode1,
+                "p_II" => (II + Sx + Sy + Sz) / 4, "p_IX" => (II + Sx - Sy - Sz) / 4,
+                "p_IZ" => (II - Sx - Sy + Sz) / 4, "p_IY" => (II - Sx + Sy - Sz) / 4, "leak" => 1 - II,
+                "max_imag" => max_imag)
+end
+
+##### GHZ state generator on a cylindrical PEPS grid #####
+#-------------------------------------------------------------------------
+# n qubits from 2n photons. peps[r, m], column m = cavity mode:
+#   rows 1..2n     signal rails (dim 3: two photons meet at the qubit beamsplitter), qubit i = rails (2i-1, 2i)
+#   rows 2n+1..4n  ancillas, the ancilla of rail r at row 2n + r (dim 3)
+# Circuit, in every column: BS(2i-1, 2i) for each qubit; every rail BS with its own ancilla; then for each link
+# i = 1..n the ancillas of rail 2i (A_i2) and rail 2i+1 (A_(i+1)1) BS with each other, link n joining rail 2n to
+# rail 1. Herald: the A_i2 output sees exactly one photon over all modes, the A_(i+1)1 output none.
+# The links close the rails into a ring, so the two layers are concentric cylinders (periodic around the rails,
+# open along the modes), the ancilla layer coupled to the signal layer site by site.
+# Dims: hadamard_bs exponentiates on the sites themselves, which is exact on every block of total photon number
+# the pair can hold whole. Qubit pair and rail-ancilla pair: ≤ 2 photons, held whole by dims (3, 3). Ancilla
+# pair: up to 4 photons, but the 1, 0 herald keeps only its 1-photon block, which is exact (a beamsplitter
+# doesn't mix photon numbers). A dim 2 ancilla would not do: the rail-ancilla 2-photon block would miss |0,2⟩,
+# and |2,0⟩ -> ½|2,0⟩ + |1,1⟩/√2 + ½|0,2⟩ needs it.
+
+# rows of the GHZ grid
+ghz_anc(r, n) = 2n + r
+ghz_links(n) = [(2i, mod1(2i + 1, 2n)) for i in 1:n]    # (rail of A_i2, rail of A_(i+1)1) for each link
+
+# The 4n x (modes) grid before any gate: rows 1..2n copies of the photon MPO padded to dim 3, rows 2n+1..4n
+# ground-state ancillas (dim 3).
+function ghz_grid_init(mpo, sites, nq)
+    mpo3, sites3 = pad_sites(mpo, sites, 3)
+    nm = length(sites3)
+    links = linkinds(mpo3)
+    peps = Matrix{ITensor}(undef, 4nq, nm)
+    gsites = Matrix{Index{Int64}}(undef, 4nq, nm)
+    for r in 1:2nq
+        new_s = [addtags(sim(s), "r=$r") for s in sites3]
+        new_l = [addtags(sim(l), "r=$r") for l in links]
+        for m in 1:nm
+            old, new = [sites3[m], sites3[m]'], [new_s[m], new_s[m]']
+            m > 1 && (push!(old, links[m-1]); push!(new, new_l[m-1]))
+            m < nm && (push!(old, links[m]); push!(new, new_l[m]))
+            peps[r, m] = replaceinds(mpo3[m], old => new)
+            gsites[r, m] = new_s[m]
+        end
+    end
+    for r in 2nq+1:4nq
+        a = siteinds("Qudit", nm, dim=3; addtags="anc,r=$r")
+        for m in 1:nm
+            peps[r, m] = op("Ground", a[m])
+            gsites[r, m] = a[m]
+        end
+    end
+    return peps, gsites
+end
+
+function ghz_grid_column!(peps, gsites, nq, m; cutoff=1e-14)
+    gate!(r1, r2) = bell_grid_bs!(peps, gsites, r1, r2, m; cutoff=cutoff)
+    for i in 1:nq
+        gate!(2i - 1, 2i)                              # the qubit's two rails
+    end
+    for r in 1:2nq
+        gate!(r, ghz_anc(r, nq))                       # each rail with its ancilla
+    end
+    for (r1, r2) in ghz_links(nq)
+        gate!(ghz_anc(r1, nq), ghz_anc(r2, nq))        # A_i2 with A_(i+1)1
+    end
+    return nothing
+end
+
+function ghz_grid_circuit!(peps, gsites, nq; cutoff=1e-14)
+    threaded_columns(m -> ghz_grid_column!(peps, gsites, nq, m; cutoff=cutoff), size(peps, 2))
+    return peps
+end
+
+# (tops, pairs): tops = signal rows 1..2n; pairs[i, m] = the two ancillas of link i (A_i2, A_(i+1)1) at column m with
+# their herald projectors absorbed, contracted together. Not one block per column as for Bell: that has a leg to
+# each of the 2n signals and is too big already at n = 3 with several modes. Merging each pair removes the
+# ancilla-ancilla bond (up to dim 81), so going round a column only crosses signal-signal and signal-ancilla bonds.
+function ghz_grid_herald(peps, gsites, nq)
+    links = ghz_links(nq)
+    tops, anc = grid_herald(peps, gsites, 1:2nq, [ghz_anc(r1, nq) for (r1, _) in links],
+                            [ghz_anc(r2, nq) for (_, r2) in links]; block=false)
+    pairs = [anc[ghz_anc(r1, nq), m] * anc[ghz_anc(r2, nq), m] for (r1, r2) in links, m in 1:size(peps, 2)]
+    return tops, pairs
+end
+
+# Tr(O P ρ) on the GHZ grid (P = herald), column by column. op_cols from bell_grid_op; nothing gives the heralding
+# probability. Each column is a ring S1 S2 [link 1] S3 S4 [link 2] ... S2n [link n] (link n closes back on S1),
+# contracted in that order: only the bond S1-[link n] and the current one are open, plus the links between columns.
+function ghz_grid_measure(tops, pairs, gsites, nq, op_cols=nothing)
+    val = ITensor(1.0)
+    for m in 1:size(tops, 2)
+        sig(r) = isnothing(op_cols) ? tops[r, m] * delta(gsites[r, m], gsites[r, m]') : tops[r, m]
+        for q in 1:nq
+            val *= sig(2q - 1)
+            isnothing(op_cols) || (val *= swapprime(op_cols[m][q], 0 => 1))   # transpose: Tr(Oρ) = Σ O[i,j] ρ[j,i]
+            val *= sig(2q)
+            val *= pairs[q, m]
+        end
+    end
+    return scalar(val)
+end
+
+# ----- ghz_grid_measure with val truncated (boundary MPS) -----
+# ghz_grid_measure's val holds every bond between mode m and m+1 (2n photon links, n herald counters, n operator
+# links, all dim 2): 2^(4n) numbers, which is what makes n ≥ 5 impossible. But val is far from full rank around the
+# ring. ghz_grid_measure_bmps keeps it as an open MPS around the ring, one site per ring block
+# (Q_q = S(2q-1) [O_q] S(2q), then P_q = pairs[q, m]), and compresses it with truncate! after every mode.
+# Bond dim found: 6 for n = 3..10 at dephasing 0.005-0.02. Matches ghz_grid_measure to ~1e-13 (n = 2..4) and an
+# exact contraction at n = 5 to 1e-14 (Code/Ch2_Code/GHZ_tester.ipynb).
+#
+# Reweighting (λ, μ): truncate!'s cutoff is relative to the whole boundary, which is dominated by never-heralded
+# configurations (by ~1/prob), so at large n the heralded part gets truncated away (e.g. every Y-containing
+# stabiliser came out 0 at n = 8). Each herald counter (operator link) goes 1 -> 2 exactly once on every term that
+# survives, so multiplying that transition by λ (μ) multiplies Tr(O P ρ) by exactly λ^n (μ^n), divided back out at
+# the end. Nothing is approximated by it; it only makes the cutoff see the heralded part.
+#
+# maxbond: pass a Ref(0) to get the largest bond dimension used.
+
+# One mode's ring blocks, in ring order Q1 P1 Q2 P2 ... Qn Pn (Pn closes back on Q1).
+function ghz_mode_blocks(tops, pairs, gsites, nq, op_cols, m)
+    sig(r) = isnothing(op_cols) ? tops[r, m] * delta(gsites[r, m], gsites[r, m]') : tops[r, m]
+    blocks = ITensor[]
+    for q in 1:nq
+        Q = sig(2q - 1)
+        isnothing(op_cols) || (Q *= swapprime(op_cols[m][q], 0 => 1))
+        Q *= sig(2q)
+        push!(blocks, Q, pairs[q, m])
+    end
+    return blocks
+end
+
+# T with its elements weighted by w[a, b] over its (left link, right link) states, w = [1 λ; 0 1]. A missing link has
+# the state fixed by the end condition (1 on the left at the first mode, 2 on the right at the last).
+function ghz_weight_transition(T, left, right, λ)
+    w = [1.0 λ; 0.0 1.0]
+    if left !== nothing && right !== nothing
+        l2, r2 = sim(left), sim(right)
+        W = ITensor(zeros(2, 2, 2, 2), left, right, l2, r2)
+        for a in 1:2, b in 1:2; W[left => a, right => b, l2 => a, r2 => b] = w[a, b]; end
+        return replaceinds(T * W, [l2, r2] => [left, right])
+    elseif right !== nothing
+        r2 = sim(right); W = ITensor(zeros(2, 2), right, r2)
+        for b in 1:2; W[right => b, r2 => b] = w[1, b]; end
+        return replaceinds(T * W, r2 => right)
+    elseif left !== nothing
+        l2 = sim(left); W = ITensor(zeros(2, 2), left, l2)
+        for a in 1:2; W[left => a, l2 => a] = w[a, 2]; end
+        return replaceinds(T * W, l2 => left)
+    end
+    return T
+end
+
+# pairs with each herald counter's 1 -> 2 transition weighted by λ (counter of the one-photon herald A_q2, see
+# ghz_links / grid_herald), and op_cols with each operator link's 1 -> 2 transition weighted by μ (bell_grid_op).
+function ghz_weight_pairs(pairs, nq, λ)
+    out = copy(pairs)
+    for q in 1:nq, m in 1:size(pairs, 2)
+        ci = filter(i -> hastags(i, "herald") && hastags(i, "r=$(ghz_anc(2q, nq))"), collect(inds(pairs[q, m])))
+        l = findfirst(i -> hastags(i, "c=$(m-1)"), ci); r = findfirst(i -> hastags(i, "c=$m"), ci)
+        out[q, m] = ghz_weight_transition(pairs[q, m], isnothing(l) ? nothing : ci[l], isnothing(r) ? nothing : ci[r], λ)
+    end
+    return out
+end
+function ghz_weight_ops(op_cols, nq, μ)
+    out = [copy(c) for c in op_cols]
+    for m in eachindex(op_cols), q in 1:nq
+        li = filter(i -> hastags(i, "op") && hastags(i, "q=$q"), collect(inds(op_cols[m][q])))
+        l = findfirst(i -> hastags(i, "l=$(m-1)"), li); r = findfirst(i -> hastags(i, "l=$m"), li)
+        out[m][q] = ghz_weight_transition(op_cols[m][q], isnothing(l) ? nothing : li[l], isnothing(r) ? nothing : li[r], μ)
+    end
+    return out
+end
+
+# Same arguments and result as ghz_grid_measure. Absorbing mode m: boundary site k is contracted with block k
+# (summing the legs between modes); the ring bonds between neighbouring blocks become MPS bonds, and the
+# ring-closing bond (Pn - Q1) is carried through every site with deltas so that the chain stays open. The bonds
+# between neighbouring sites are combined and the MPS truncated to maxdim / cutoff.
+function ghz_grid_measure_bmps(tops, pairs, gsites, nq, op_cols=nothing; maxdim=32, cutoff=1e-12, λ=4.0, μ=4.0,
+                               maxbond=nothing, verbose=false)
+    pw = λ == 1 ? pairs : ghz_weight_pairs(pairs, nq, λ)
+    ow = (isnothing(op_cols) || μ == 1) ? op_cols : ghz_weight_ops(op_cols, nq, μ)
+    scale = λ^nq * (isnothing(op_cols) ? 1.0 : μ^nq)
+    M, L = size(tops, 2), 2nq
+    B = nothing                                   # the boundary MPS tensors, B[k] = site k
+    for m in 1:M
+        blk = ghz_mode_blocks(tops, pw, gsites, nq, ow, m)
+        T = isnothing(B) ? blk : [B[k] * blk[k] for k in 1:L]
+        cl = collect(commoninds(blk[L], blk[1]))  # the ring-closing bond
+        if !isempty(cl)
+            copies = [sim.(cl) for _ in 1:L-1]    # copies[k] sits on the bond between site k and k+1
+            T[1] = replaceinds(T[1], cl => copies[1])
+            for k in 2:L-1, (a, b) in zip(copies[k-1], copies[k])
+                T[k] *= delta(a, b)
+            end
+            T[L] = replaceinds(T[L], cl => copies[L-1])
+        end
+        for k in 1:L-1
+            cb = commoninds(T[k], T[k+1])
+            if length(cb) > 1
+                C = combiner(cb...; tags="Link,l=$k")
+                T[k] *= C; T[k+1] *= dag(C)
+            end
+        end
+        m == M && return scalar(foldl(*, T)) / scale
+        ψ = MPS(T)
+        truncate!(ψ; maxdim=maxdim, cutoff=cutoff)
+        B = [ψ[k] for k in 1:L]
+        isnothing(maxbond) || (maxbond[] = max(maxbond[], maximum(linkdims(ψ))))
+        verbose && println("mode $m: boundary MPS link dims ", linkdims(ψ))
+    end
+end
+
+# The circuit is symmetric under q -> q+1 round the ring (links i -> i+1, identical photons), so a Pauli string and
+# its cyclic shifts have the same value. ghz_canon(str) = the smallest rotation: measure once per orbit (sym = true
+# in ghz_group_values / ghz_grid_results, ~n times fewer measurements).
+ghz_canon(str) = minimum(Base.join(str[mod1(k + s, length(str))] for k in 1:length(str)) for s in 0:length(str)-1)
+
+# The 2^n elements of the GHZ stabiliser group, up to their sign on the state: Z_S X^f with S an even-size set of
+# qubits (z = its indicator) and f ∈ {0, 1}. Z_S X^f = phase * str as a Pauli string, since ZX = iY on a qubit of S.
+function ghz_group(nq)
+    els = []
+    for zb in 0:2^nq-1
+        z = digits(zb, base=2, pad=nq)
+        iseven(sum(z)) || continue
+        for f in 0:1
+            str = Base.join(f == 0 ? (z[q] == 1 ? 'Z' : 'I') : (z[q] == 1 ? 'Y' : 'X') for q in 1:nq)
+            push!(els, (str=str, phase=(f == 1 ? (-1)^(sum(z) ÷ 2) : 1), z=z, f=f))
+        end
+    end
+    return els
+end
+
+# Heralding probability and ⟨Z_S X^f⟩ on the heralded state (divided by the probability) for every group element,
+# each a logically projected operator (bell_grid_pair_ops). measure: ghz_grid_measure (exact) or
+# ghz_grid_measure_bmps (truncated val; pass a closure to change its settings). sym = true measures one string per
+# orbit of the ring shift (ghz_canon).
+function ghz_group_values(tops, anc, gsites, nq; measure=ghz_grid_measure, sym=false)
+    prob = real(measure(tops, anc, gsites, nq))
+    els = ghz_group(nq)
+    raw(str) = measure(tops, anc, gsites, nq, bell_grid_op(str, gsites)) / prob
+    cache = Dict{String, Any}()
+    vals = map(els) do el     # sequential: threads here were slower (BLAS already uses the cores) and multiply memory
+        v = el.phase * (sym ? get!(() -> raw(ghz_canon(el.str)), cache, ghz_canon(el.str)) : raw(el.str))
+        abs(imag(v)) > 1e-8 && @warn "ghz_group_values: complex expectation value" el.str v
+        real(v)
+    end
+    return prob, els, vals
+end
+
+# The sign of each group element on the ideal GHZ state, which defines the ideal: the circuit's output for a
+# perfect single-mode photon (with the Hadamard BS this is e.g. (|000⟩ - |111⟩)/√2 for n = 3).
+function ghz_ideal_signs(nq)
+    mpo, sites, _ = create_photon_direct(1, 0.0, 1.0, 0.01, 1.0; eigenvals=[1.0])
+    peps, gsites = ghz_grid_init(mpo, sites, nq)
+    ghz_grid_circuit!(peps, gsites, nq)
+    _, _, vals = ghz_group_values(ghz_grid_herald(peps, gsites, nq)..., gsites, nq)
+    maximum(abs.(abs.(vals) .- 1)) < 1e-8 || error("ghz_ideal_signs: perfect photon output is not a GHZ state: $vals")
+    return round.(Int, vals)
+end
+
+# Everything measured on the heralded GHZ state: "prob"; the signed stabilisers ("-XXX", "ZZI", ...: +1 on the
+# ideal state; the identity element "III" is the weight in the logical subspace, "leak" = 1 - III); and the
+# GHZ-basis error weights "p_E" = ⟨GHZ|E† ρ E|GHZ⟩ (temporal modes traced out). E runs over Z^a on qubit 1 times
+# X on a set of qubits not containing qubit 1: every other Pauli gives one of these states up to a phase
+# (Z_i ≡ Z_1, X on a set ≡ X on its complement), so these are all the distinct errors and they sum to III.
+# signs: ghz_ideal_signs(nq). measure, sym: see ghz_group_values. For n ≥ 5 use
+# measure = ghz_grid_measure_bmps, sym = true.
+function ghz_grid_results(tops, anc, gsites, nq; signs, measure=ghz_grid_measure, sym=false)
+    prob, els, vals = ghz_group_values(tops, anc, gsites, nq; measure, sym)
+    sv = signs .* vals
+    res = Dict{String, Float64}("prob" => prob, "leak" => 1 - sv[findfirst(el -> el.str == "I"^nq, els)])
+    for (el, s, v) in zip(els, signs, sv)
+        res[(s * el.phase < 0 ? "-" : "") * el.str] = v
+    end
+    for a in 0:1, yb in 0:2^(nq-1)-1
+        y = [0; digits(yb, base=2, pad=nq-1)]
+        E = Base.join(q == 1 ? (a == 1 ? 'Z' : 'I') : (y[q] == 1 ? 'X' : 'I') for q in 1:nq)
+        res["p_" * E] = sum(sv[k] * (-1)^(sum(els[k].z .* y) + a * els[k].f) for k in eachindex(els)) / 2^nq
+    end
+    return res
 end
 
 fmt_secs(s) = s < 60 ? "$(round(Int, s))s" : "$(div(round(Int, s), 60))m$(lpad(rem(round(Int, s), 60), 2, '0'))s"

@@ -1,0 +1,172 @@
+stim 1.16.0
+[hexagon] cell 1 ok (0s)
+tiles = 16, hexagons = 48, points = 96
+[hexagon] cell 3 ok (0s)
+points = 96, total_t = 12, qubits = 1152
+fusions = 576, measurement records = 1152
+[hexagon] cell 14 ok (3s)
+hexagons = 48, cycles = 2 -> detectors = 192 (expect 192)
+detector weight distribution: {12: 192}
+[hexagon] cell 18 ok (0s)
+hexagon checks: 192, rank 190
+[hexagon] cell 19 ok (0s)
+DEM built: all 192 detectors deterministic
+[hexagon] cell 21 ok (3s)
+st5: n_cycles=4, total_t=24, n_qubits=2304, nmeas=2304
+[hexagon] cell 29 ok (6s)
+x: internal {1: 'green', 2: 'blue', 0: 'red'}  crossing(k,k+1) {0: 'blue', 2: 'green', 1: 'red'}
+y: internal {0: 'green', 1: 'blue', 2: 'red'}  crossing(k,k+1) {1: 'green', 2: 'blue', 0: 'red'}
+[hexagon] cell 31 ok (0s)
+Timelike X weight 144, Timelike Z weight 144
+[hexagon] cell 33 ok (0s)
+Vertical Z weight 144, Horizontal Z weight 144
+[hexagon] cell 35 ok (0s)
+Vertical X weight 128, Horizontal X weight 128
+[hexagon] cell 37 ok (0s)
+[hexagon] cell 41 ok (0s)
+[hexagon] cell 44 ok (0s)
+[hexagon] cell 47 ok (0s)
+[hexagon] cell 57 ok (0s)
+[hexagon] cell 64 ok (0s)
+H-fusions: 288 of 576 fusions
+X checks read only XX records: True
+Z checks read only ZZ records: True
+direct rule == §3 checks with records swapped on XX steps: True
+detector weight distribution: {12: 192}
+[hexagon] cell 76 ok (3s)
+  [built H-fusion Lx=6: outcomes=288 checks=48 logicals=6]
+H-fusion circuit Lx=6: noiseless reference sample all-zero: True
+  [built H-fusion Lx=9: outcomes=972 checks=162 logicals=6]
+H-fusion circuit Lx=9: noiseless reference sample all-zero: True
+[hexagon] cell 82 ok (8s)
+[hexagon] cell 86 ok (0s)
+[hexagon] cell 98 ok (0s)
+X_aX_b outcome = 1st record of a plain fusion, 2nd record of an H-fusion: OK
+  [built Lx=12: outcomes=2304 checks=382 logicals=6]
+  [bias structure regular fusion Lx=12: outcomes=2304 edges=2304]
+uniform-weight bias matcher vs §6 matcher: predictions differ on 0/2000 shots, matching weight (in edge units) differs on 0
+[hexagon] cell 108 ok (41s)
+[hexagon] cell 117 ok (0s)
+[hexagon] cell 121 ok (0s)
+  [Lx=18 n_cycles=8: outcomes=10368, checks=1728, 10368 edges, deterministic on 64 shots (26s)]
+n_cycles=8 Lx=18 δ=0.0000: 9 pts (16s, total 0.01 h)
+n_cycles=8 Lx=18 δ=0.0625: 9 pts (15s, total 0.02 h)
+n_cycles=8 Lx=18 δ=0.1250: 9 pts (15s, total 0.02 h)
+n_cycles=8 Lx=18 δ=0.1875: 9 pts (15s, total 0.02 h)
+n_cycles=8 Lx=18 δ=0.2500: 9 pts (15s, total 0.03 h)
+n_cycles=8 Lx=18 δ=0.3125: 9 pts (14s, total 0.03 h)
+n_cycles=8 Lx=18 δ=0.3750: 9 pts (14s, total 0.04 h)
+n_cycles=8 Lx=18 δ=0.4375: 9 pts (14s, total 0.04 h)
+n_cycles=8 Lx=18 δ=0.5000: 9 pts (14s, total 0.04 h)
+n_cycles=8 Lx=18 δ=0.5625: 9 pts (14s, total 0.05 h)
+n_cycles=8 Lx=18 δ=0.6250: 9 pts (13s, total 0.05 h)
+n_cycles=8 Lx=18 δ=0.6875: 9 pts (13s, total 0.05 h)
+n_cycles=8 Lx=18 δ=0.7500: 9 pts (13s, total 0.06 h)
+n_cycles=8 Lx=18 δ=0.8125: 9 pts (13s, total 0.06 h)
+n_cycles=8 Lx=18 δ=0.8750: 9 pts (13s, total 0.07 h)
+n_cycles=8 Lx=18 δ=0.9375: 9 pts (15s, total 0.07 h)
+n_cycles=8 Lx=18 δ=1.0000: 9 pts (15s, total 0.07 h)
+  [Lx=21 n_cycles=8: outcomes=14112, checks=2352, 14112 edges, deterministic on 64 shots (37s)]
+n_cycles=8 Lx=21 δ=0.0000: 9 pts (24s, total 0.09 h)
+n_cycles=8 Lx=21 δ=0.0625: 9 pts (22s, total 0.10 h)
+n_cycles=8 Lx=21 δ=0.1250: 9 pts (24s, total 0.10 h)
+n_cycles=8 Lx=21 δ=0.1875: 9 pts (23s, total 0.11 h)
+n_cycles=8 Lx=21 δ=0.2500: 9 pts (20s, total 0.12 h)
+n_cycles=8 Lx=21 δ=0.3125: 9 pts (24s, total 0.12 h)
+n_cycles=8 Lx=21 δ=0.3750: 9 pts (20s, total 0.13 h)
+n_cycles=8 Lx=21 δ=0.4375: 9 pts (22s, total 0.13 h)
+n_cycles=8 Lx=21 δ=0.5000: 9 pts (22s, total 0.14 h)
+n_cycles=8 Lx=21 δ=0.5625: 9 pts (20s, total 0.15 h)
+n_cycles=8 Lx=21 δ=0.6250: 9 pts (19s, total 0.15 h)
+n_cycles=8 Lx=21 δ=0.6875: 9 pts (19s, total 0.16 h)
+n_cycles=8 Lx=21 δ=0.7500: 9 pts (18s, total 0.16 h)
+n_cycles=8 Lx=21 δ=0.8125: 9 pts (19s, total 0.17 h)
+n_cycles=8 Lx=21 δ=0.8750: 9 pts (19s, total 0.17 h)
+n_cycles=8 Lx=21 δ=0.9375: 9 pts (22s, total 0.18 h)
+n_cycles=8 Lx=21 δ=1.0000: 9 pts (23s, total 0.18 h)
+  [Lx=18 n_cycles=8: outcomes=10368, checks=1728, 10368 edges, deterministic on 64 shots (26s)]
+n_cycles=8 Lx=18 δ=0.9375: 5 pts (6s, total 0.19 h)
+  [Lx=21 n_cycles=8: outcomes=14112, checks=2352, 14112 edges, deterministic on 64 shots (34s)]
+n_cycles=8 Lx=21 δ=0.9375: 5 pts (8s, total 0.20 h)
+n_cycles=8 done: 0.000:1.651%  0.062:1.510%  0.125:1.331%  0.188:1.314%  0.250:1.190%  0.312:1.105%  0.375:1.100%  0.438:1.067%  0.500:1.027%  0.562:0.971%  0.625:0.988%  0.688:0.889%  0.750:0.971%  0.812:0.978%  0.875:0.961%  0.938:1.003%  1.000:1.302%
+  [Lx=18 n_cycles=14: outcomes=18144, checks=3024, 18144 edges, deterministic on 64 shots (44s)]
+n_cycles=14 Lx=18 δ=0.0000: 9 pts (29s, total 0.22 h)
+n_cycles=14 Lx=18 δ=0.0625: 9 pts (28s, total 0.23 h)
+n_cycles=14 Lx=18 δ=0.1250: 9 pts (32s, total 0.24 h)
+n_cycles=14 Lx=18 δ=0.1875: 9 pts (34s, total 0.25 h)
+n_cycles=14 Lx=18 δ=0.2500: 9 pts (29s, total 0.26 h)
+n_cycles=14 Lx=18 δ=0.3125: 9 pts (29s, total 0.27 h)
+n_cycles=14 Lx=18 δ=0.3750: 9 pts (35s, total 0.28 h)
+n_cycles=14 Lx=18 δ=0.4375: 9 pts (26s, total 0.28 h)
+n_cycles=14 Lx=18 δ=0.5000: 9 pts (26s, total 0.29 h)
+n_cycles=14 Lx=18 δ=0.5625: 9 pts (29s, total 0.30 h)
+n_cycles=14 Lx=18 δ=0.6250: 9 pts (30s, total 0.31 h)
+n_cycles=14 Lx=18 δ=0.6875: 9 pts (29s, total 0.32 h)
+n_cycles=14 Lx=18 δ=0.7500: 9 pts (28s, total 0.32 h)
+n_cycles=14 Lx=18 δ=0.8125: 9 pts (29s, total 0.33 h)
+n_cycles=14 Lx=18 δ=0.8750: 9 pts (26s, total 0.34 h)
+n_cycles=14 Lx=18 δ=0.9375: 9 pts (36s, total 0.35 h)
+n_cycles=14 Lx=18 δ=1.0000: 9 pts (35s, total 0.36 h)
+  [Lx=21 n_cycles=14: outcomes=24696, checks=4116, 24696 edges, deterministic on 64 shots (216s)]
+n_cycles=14 Lx=21 δ=0.0000: 9 pts (152s, total 0.46 h)
+n_cycles=14 Lx=21 δ=0.0625: 9 pts (53s, total 0.48 h)
+n_cycles=14 Lx=21 δ=0.1250: 9 pts (39s, total 0.49 h)
+n_cycles=14 Lx=21 δ=0.1875: 9 pts (36s, total 0.50 h)
+n_cycles=14 Lx=21 δ=0.2500: 9 pts (35s, total 0.51 h)
+n_cycles=14 Lx=21 δ=0.3125: 9 pts (35s, total 0.52 h)
+n_cycles=14 Lx=21 δ=0.3750: 9 pts (35s, total 0.53 h)
+n_cycles=14 Lx=21 δ=0.4375: 9 pts (36s, total 0.54 h)
+n_cycles=14 Lx=21 δ=0.5000: 9 pts (35s, total 0.55 h)
+n_cycles=14 Lx=21 δ=0.5625: 9 pts (35s, total 0.55 h)
+n_cycles=14 Lx=21 δ=0.6250: 9 pts (34s, total 0.56 h)
+n_cycles=14 Lx=21 δ=0.6875: 9 pts (38s, total 0.57 h)
+n_cycles=14 Lx=21 δ=0.7500: 9 pts (40s, total 0.59 h)
+n_cycles=14 Lx=21 δ=0.8125: 9 pts (39s, total 0.60 h)
+n_cycles=14 Lx=21 δ=0.8750: 9 pts (39s, total 0.61 h)
+n_cycles=14 Lx=21 δ=0.9375: 9 pts (44s, total 0.62 h)
+n_cycles=14 Lx=21 δ=1.0000: 9 pts (55s, total 0.64 h)
+n_cycles=14 done: 0.000:1.732%  0.062:1.562%  0.125:1.436%  0.188:1.356%  0.250:1.325%  0.312:1.251%  0.375:1.200%  0.438:1.172%  0.500:1.150%  0.562:1.133%  0.625:1.132%  0.688:1.100%  0.750:1.107%  0.812:1.148%  0.875:1.145%  0.938:1.233%  1.000:1.580%
+  [Lx=18 n_cycles=28: outcomes=36288, checks=6048, 36288 edges, deterministic on 64 shots (95s)]
+n_cycles=28 Lx=18 δ=0.0000: 9 pts (65s, total 0.68 h)
+n_cycles=28 Lx=18 δ=0.0625: 9 pts (68s, total 0.70 h)
+n_cycles=28 Lx=18 δ=0.1250: 9 pts (65s, total 0.72 h)
+n_cycles=28 Lx=18 δ=0.1875: 9 pts (66s, total 0.74 h)
+n_cycles=28 Lx=18 δ=0.2500: 9 pts (69s, total 0.75 h)
+n_cycles=28 Lx=18 δ=0.3125: 9 pts (68s, total 0.77 h)
+n_cycles=28 Lx=18 δ=0.3750: 9 pts (73s, total 0.79 h)
+n_cycles=28 Lx=18 δ=0.4375: 9 pts (64s, total 0.81 h)
+n_cycles=28 Lx=18 δ=0.5000: 9 pts (68s, total 0.83 h)
+n_cycles=28 Lx=18 δ=0.5625: 9 pts (68s, total 0.85 h)
+n_cycles=28 Lx=18 δ=0.6250: 9 pts (64s, total 0.87 h)
+n_cycles=28 Lx=18 δ=0.6875: 9 pts (62s, total 0.88 h)
+n_cycles=28 Lx=18 δ=0.7500: 9 pts (75s, total 0.90 h)
+n_cycles=28 Lx=18 δ=0.8125: 9 pts (96s, total 0.93 h)
+n_cycles=28 Lx=18 δ=0.8750: 9 pts (101s, total 0.96 h)
+n_cycles=28 Lx=18 δ=0.9375: 9 pts (118s, total 0.99 h)
+n_cycles=28 Lx=18 δ=1.0000: 9 pts (108s, total 1.02 h)
+  [Lx=21 n_cycles=28: outcomes=49392, checks=8232, 49392 edges, deterministic on 64 shots (122s)]
+n_cycles=28 Lx=21 δ=0.0000: 9 pts (103s, total 1.08 h)
+n_cycles=28 Lx=21 δ=0.0625: 9 pts (114s, total 1.12 h)
+n_cycles=28 Lx=21 δ=0.1250: 9 pts (125s, total 1.15 h)
+n_cycles=28 Lx=21 δ=0.1875: 9 pts (96s, total 1.18 h)
+n_cycles=28 Lx=21 δ=0.2500: 9 pts (81s, total 1.20 h)
+n_cycles=28 Lx=21 δ=0.3125: 9 pts (85s, total 1.22 h)
+n_cycles=28 Lx=21 δ=0.3750: 9 pts (84s, total 1.25 h)
+n_cycles=28 Lx=21 δ=0.4375: 9 pts (81s, total 1.27 h)
+n_cycles=28 Lx=21 δ=0.5000: 9 pts (82s, total 1.29 h)
+n_cycles=28 Lx=21 δ=0.5625: 9 pts (80s, total 1.32 h)
+n_cycles=28 Lx=21 δ=0.6250: 9 pts (83s, total 1.34 h)
+n_cycles=28 Lx=21 δ=0.6875: 9 pts (96s, total 1.36 h)
+n_cycles=28 Lx=21 δ=0.7500: 9 pts (94s, total 1.39 h)
+n_cycles=28 Lx=21 δ=0.8125: 9 pts (95s, total 1.42 h)
+n_cycles=28 Lx=21 δ=0.8750: 9 pts (103s, total 1.45 h)
+n_cycles=28 Lx=21 δ=0.9375: 9 pts (124s, total 1.48 h)
+n_cycles=28 Lx=21 δ=1.0000: 9 pts (118s, total 1.51 h)
+  [Lx=18 n_cycles=28: outcomes=36288, checks=6048, 36288 edges, deterministic on 64 shots (91s)]
+n_cycles=28 Lx=18 δ=0.2500: 5 pts (60s, total 1.55 h)
+n_cycles=28 Lx=18 δ=0.4375: 5 pts (74s, total 1.58 h)
+  [Lx=21 n_cycles=28: outcomes=49392, checks=8232, 49392 edges, deterministic on 64 shots (117s)]
+n_cycles=28 Lx=21 δ=0.2500: 5 pts (98s, total 1.64 h)
+n_cycles=28 Lx=21 δ=0.4375: 5 pts (99s, total 1.66 h)
+n_cycles=28 done: 0.000:1.759%  0.062:1.624%  0.125:1.472%  0.188:1.413%  0.250:1.393%  0.312:1.264%  0.375:1.242%  0.438:1.253%  0.500:1.174%  0.562:1.163%  0.625:1.160%  0.688:1.180%  0.750:1.208%  0.812:1.190%  0.875:1.207%  0.938:1.297%  1.000:1.629%
+done

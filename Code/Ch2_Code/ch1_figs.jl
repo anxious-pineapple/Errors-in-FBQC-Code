@@ -113,7 +113,7 @@ end
 
 # ---------------------------------------------------------------- populations and modes
 # Emitter population, mean photon number of each cavity and the output flux ⟨L₀†L₀⟩, log-log.
-function pops_time(d, title; t_lo=1e-4, y_lo=1e-8, pulse=nothing)
+function pops_time(d, title; t_lo=1e-4, y_lo=1e-8, pulse=nothing, legend_at=(loc="lower left",))
     t, n = d["t_save"], d["no_cavs"]
     k = findall(>=(t_lo), t)
     nbar = d["cav_pops"][:, :, 2] .+ 2 .* d["cav_pops"][:, :, 3]
@@ -130,7 +130,7 @@ function pops_time(d, title; t_lo=1e-4, y_lo=1e-8, pulse=nothing)
     ax.set_xlabel(raw"Time ($1/\gamma$)")
     ax.set_ylabel(raw"Population, $\langle n_i\rangle$")
     ax.set_title(title)
-    ax.legend(frameon=false, fontsize=7, loc="lower left")
+    ax.legend(; frameon=false, fontsize=7, legend_at...)
     cavity_colourbar(fig, ax, n)
     return fig
 end
@@ -170,12 +170,14 @@ function modes_plot(d, title; xscale="linear", t_lo=0.0, drive=nothing)
     return fig
 end
 
-# Final Fock-level populations of each cavity, ⟨0|ρᵢ|0⟩ + ⟨1|ρᵢ|1⟩ + ⟨2|ρᵢ|2⟩ = 1, stacked.
+# Final Fock-level populations of each cavity, ⟨0|ρᵢ|0⟩ + ⟨1|ρᵢ|1⟩ + ⟨2|ρᵢ|2⟩ = 1, stacked (top). The 2-photon part is
+# far too small to see there (≤ 1e-4), so it has its own log-scale panel underneath.
 function fock_bars(d, title)
     P = d["cav_pops"][end, :, :]            # cavity × (0, 1, 2)
     n = size(P, 1)
     x = collect(1:n)
-    fig, ax = plt.subplots(figsize=(3.4, 2.4))
+    fig, axs = plt.subplots(2, 1, figsize=(3.4, 3.0), sharex=true, gridspec_kw=Dict("height_ratios" => [2.2, 1], "hspace" => 0.08))
+    ax, ax2 = axs
     cols = ("0.82", "C0", "#c0392b")
     labs = (raw"$|0\rangle$", raw"$|1\rangle$", raw"$|2\rangle$")
     bottom = zeros(n)
@@ -183,19 +185,18 @@ function fock_bars(d, title)
         ax.bar(x, P[:, m], bottom=bottom, width=0.7, color=cols[m], edgecolor="white", linewidth=0.3, label=labs[m])
         bottom .+= P[:, m]
     end
-    # the 2-photon part is too small to see as a bar: its value above each bar
-    for i in 1:n
-        ax.text(i, 1.02, "$(round(P[i, 3]*1e3, sigdigits=2))", ha="center", va="bottom", fontsize=5, color=cols[3], rotation=90)
-    end
-    ax.text(0.0, 1.02, raw"$\langle 2|\rho_i|2\rangle\ (10^{-3})$:", ha="right", va="bottom", fontsize=5, color=cols[3],
-            transform=ax.get_yaxis_transform())
-    ax.set_ylim(0, 1.18)
+    ax.set_ylim(0, 1.0)
     ax.set_yticks([0, 0.25, 0.5, 0.75, 1.0])
-    ax.set_xticks(x); ax.xaxis.set_minor_locator(tick.NullLocator())
-    ax.set_xlabel(raw"Cavity $i$")
     ax.set_ylabel("Population")
     ax.set_title(title)
-    ax.legend(frameon=false, fontsize=7, loc="center right")
+    ax.legend(frameon=true, framealpha=0.9, edgecolor="none", fontsize=7, loc="center right")
+    ax2.bar(x, [v > 0 ? v : NaN for v in P[:, 3]], width=0.7, color=cols[3], edgecolor="white", linewidth=0.3)
+    ax2.set_yscale("log")
+    ax2.yaxis.set_major_locator(tick.LogLocator(numticks=4))
+    ax2.set_ylabel(raw"$\langle 2|\rho_i|2\rangle$")
+    ax2.set_xticks(x); ax2.xaxis.set_minor_locator(tick.NullLocator())
+    ax2.set_xlabel(raw"Cavity $i$")
+    fig.align_ylabels([ax, ax2])
     return fig
 end
 
@@ -217,7 +218,8 @@ d = load_or_skip("drv_pops_ncav10_dep100_tau10_tf20.jld2")
 if !isnothing(d)
     τ = d["τ"]; τps = round(Int, τ*1000)
     println("  driven: final P(N) = ", d["P_N"][end, :], ", P_e = ", d["P_e"][end])
-    save(pops_time(d, "Driven emission (\$\\tau\$ = $τps ps, \$\\Gamma\$ = $(d["depha"]))"; t_lo=1e-3, pulse=(3τ, 7τ)), "Ch1_drv_pops_time")
+    save(pops_time(d, "Driven emission (\$\\tau\$ = $τps ps, \$\\Gamma\$ = $(d["depha"]))"; t_lo=1e-3, pulse=(3τ, 7τ),
+                    legend_at=(loc="upper left",)), "Ch1_drv_pops_time")
     save(modes_plot(d, "Temporal modes, driven (\$\\tau\$ = $τps ps, \$\\Gamma\$ = $(d["depha"]))"; xscale="log", t_lo=1e-3,
                     drive=(d["Ω0"], τ)), "Ch1_drv_modes")
     save(fock_bars(d, "Final cavity state, driven (\$\\tau\$ = $τps ps, \$t\$ = $(Int(d["t_end"])))"), "Ch1_drv_fock_bars")

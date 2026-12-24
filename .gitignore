@@ -28,6 +28,8 @@ res_bmps_*.jld2
 # Driven-photon / ODE reference caches
 drv_*.jld2
 ode_*.jld2
+# ...but keep the Chapter 1 figure data (small results, needed to make the plots on another machine)
+!Data/Ch1_figs/*.jld2
 
 # Python bytecode caches
 __pycache__/

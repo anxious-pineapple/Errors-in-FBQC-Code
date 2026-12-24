@@ -1,1 +1,6 @@
-[                              ] t = 0.0/30.0  dt = 5.8e-10  χ = 20  elapsed 16s  ETA ~13796533250m21s    [                              ] t = 0.0/30.0  dt = 2.1e-10  χ = 77  elapsed 1m38s  ETA ~33251772236m39s    [                              ] t = 0.0/30.0  dt = 1.4e-10  χ = 76  elapsed 4m07s  ETA ~76410050053m10s    [                              ] t = 0.0/30.0  dt = 1.4e-10  χ = 81  elapsed 10m17s  ETA ~176098524325m39s    
+[                              ] t = 0.0/30.0  dt = 5.8e-10  χ = 20  elapsed 16s  ETA ~13796533250m21s    [                              ] t = 0.0/30.0  dt = 2.1e-10  χ = 77  elapsed 1m38s  ETA ~33251772236m39s    [                              ] t = 0.0/30.0  dt = 1.4e-10  χ = 76  elapsed 4m07s  ETA ~76410050053m10s    [                              ] t = 0.0/30.0  dt = 1.4e-10  χ = 81  elapsed 10m17s  ETA ~176098524325m39s    [                              ] t = 0.0/30.0  dt = 8.9e-11  χ = 70  elapsed 19m36s  ETA ~319233916715m35s    [                              ] t = 0.0/30.0  dt = 1.1e-10  χ = 71  elapsed 23m12s  ETA ~357416211130m41s    
+[24039] signal (15): Terminated: 15
+in expression starting at /Users/ygup3491/Documents/Documents - ADQG22GYJ0N/Errors-in-FBQC-Code/Code/Ch2_Code/ch1_figs_gen.jl:20
+.Lzgemm_kernel_L4_M4_22 at /Users/ygup3491/.julia/juliaup/julia-1.10.4+0.aarch64.apple.darwin14/lib/julia/libopenblas64_.dylib (unknown line)
+unknown function (ip: 0x0)
+Allocations: 148735120 (Pool: 148388385; Big: 346735); GC: 1138

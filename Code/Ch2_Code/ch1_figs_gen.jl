@@ -1,6 +1,7 @@
 # Data for the Chapter 1 photon-generation figures (ch1_figs.jl makes the plots), cached in Data/Ch1_figs/*.jld2.
 # Each stage only runs if its file is missing. Run from the repo root, one stage at a time for the heavy ones:
-#   julia --project=. Code/Ch2_Code/ch1_figs_gen.jl sp_chi      # 10-cavity bond dimensions, spontaneous emission (hours)
+#   julia --project=. Code/Ch2_Code/ch1_figs_gen.jl sp_chi [ncav=10]   # bond dimensions, spontaneous emission. 5 cavities:
+#        2 min; 10 cavities: still at t ≈ 1e-9 after 23 min on a 16 GB M-series Mac (χ ≈ 80, steps ≈ 1e-10), i.e. days
 #   julia --project=. Code/Ch2_Code/ch1_figs_gen.jl sp_pops     # populations + modes, spontaneous emission (minutes)
 #   julia --project=. Code/Ch2_Code/ch1_figs_gen.jl drv_pops    # populations + modes + final Fock levels, driven (minutes)
 #   julia --project=. Code/Ch2_Code/ch1_figs_gen.jl drv_chi     # 10-cavity bond dimensions, driven (hours)
@@ -11,24 +12,27 @@ const ROOT = normpath(joinpath(@__DIR__, "..", ".."))
 const DATA_DIR = joinpath(ROOT, "Data", "Ch1_figs")
 mkpath(DATA_DIR)
 gamma, dt = 1, 0.01
-stages = ARGS
-log(s) = (println(s); flush(stdout))
+stages = filter(a -> !occursin('=', a), ARGS)
+# sp_chi cavity count: `ncav=7` on the command line (default 10)
+ncav_arg = findfirst(a -> startswith(a, "ncav="), ARGS)
+sp_chi_ncav = isnothing(ncav_arg) ? 10 : parse(Int, ARGS[ncav_arg][6:end])
+say(s) = (println(s); flush(stdout))   # not `log`: that would shadow Base.log
 
 # ---------------- 1. bond dimension during capture, spontaneous emission (Ch1.ipynb cells 12-14 at 10 cavities) ----------------
 # Evolve at cutoff 1e-16 and truncate once at 1e-12: the settings that reach the ideal χ (2 on cavity bonds, 1 on the
 # emitter bond) at 5 cavities. t_capture = 30: the emitter holds bonds 1-2 above the ideal until t ≈ 27.
 if "sp_chi" in stages
-    no_cavs, depha, t_capture = 10, 0.02, 30.0
+    no_cavs, depha, t_capture = sp_chi_ncav, 0.02, 30.0
     file = joinpath(DATA_DIR, "sp_chi_ncav$(no_cavs)_dep$(round(Int, depha*10000))_tf$(Int(t_capture)).jld2")
     if isfile(file)
-        log("exists: $file")
+        say("exists: $file")
     else
         wall = @elapsed begin
             couplings = MPOFuncs.photon_couplings(no_cavs, depha, gamma, 2dt, t_capture)
             mpo, sites, e_vals, (t_hist, linkdims_hist) = MPOFuncs.capture_photon(no_cavs, depha, gamma, dt, t_capture;
                 couplings=couplings, cutoff=1e-16, final_cutoff=1e-12, progress_every=60.0)
         end
-        log("sp_chi: $(round(wall/60, digits=1)) min, final χ $(linkdims_hist[end]), cavity MPO $(linkdims(mpo))")
+        say("sp_chi: $(round(wall/60, digits=1)) min, final χ $(linkdims_hist[end]), cavity MPO $(linkdims(mpo))")
         jldsave(file; no_cavs, depha, t_capture, t_hist, linkdims_hist=collect.(linkdims_hist), e_vals, wall)
     end
 end
@@ -68,24 +72,49 @@ function fock_evolve(gv_f, no_cavs, gamma, depha, t_save; excited, nmax, Ω=noth
     adc = [ad[i] * c for i in 1:no_cavs]
     ada = Dict((i, j) => ad[i] * a[j] for i in 1:no_cavs for j in 1:i-1)
     rg, κ = sqrt(gamma), depha / 2
-    Lof(t) = rg * c + sum(gv_f[i](t) * a[i] for i in 1:no_cavs)
-    # dρ/dt = Kρ + ρK† + L₀ρL₀† + κσzρσz,
-    # K = -½[2iH(t) + γ c†c + Σᵢ|gᵢ|²aᵢ†aᵢ + 2√γ Σᵢ gᵢ* aᵢ†c + 2 Σ_{i>j} gᵢ* gⱼ aᵢ†aⱼ + κ]   (as drho / driven_photon_fock)
-    function f!(dρ, ρ, p, t)
-        g = [gv_f[i](t) for i in 1:no_cavs]
-        K = gamma * cdc
-        isnothing(Ω) || (K += 2im * (Ω(t)/2 * (c + cd)))
-        L = rg * c
+    # The couplings diverge as 1/√t near t = 0 (spontaneous emission), so the solver takes ~10⁵ steps: the right-hand
+    # side works in place on dense buffers, adding the sparse operators entry by entry (allocating sparse sums made the
+    # 10-cavity run take 10 min and 800 GiB of allocations).
+    function addsp!(M, S, α)
+        rows, vals = rowvals(S), nonzeros(S)
+        for j in 1:size(S, 2), q in nzrange(S, j)
+            M[rows[q], j] += α * vals[q]
+        end
+    end
+    K, L, T1, T2 = (zeros(ComplexF64, D, D) for _ in 1:4)
+    zz = (z -> z * z')(ComplexF64[s[1] == 1 ? 1 : -1 for s in states])   # κ(σzρσz - ρ) = κ(zz - 1)∘ρ
+    g = zeros(ComplexF64, no_cavs)
+    function build_L!(L, t)
+        fill!(L, 0); addsp!(L, c, rg)
         for i in 1:no_cavs
-            K += abs2(g[i]) * Na[i] + 2rg * conj(g[i]) * adc[i]
-            L += g[i] * a[i]
+            addsp!(L, a[i], gv_f[i](t))
+        end
+        return L
+    end
+    # dρ/dt = Kρ + ρK† + L₀ρL₀† + κσzρσz - κρ,
+    # K = -½[2iH(t) + γ c†c + Σᵢ|gᵢ|²aᵢ†aᵢ + 2√γ Σᵢ gᵢ* aᵢ†c + 2 Σ_{i>j} gᵢ* gⱼ aᵢ†aⱼ]   (as drho / driven_photon_fock)
+    function f!(dρ, ρ, p, t)
+        for i in 1:no_cavs
+            g[i] = gv_f[i](t)
+        end
+        fill!(K, 0)
+        addsp!(K, cdc, gamma)
+        if !isnothing(Ω)
+            addsp!(K, c, 1im * Ω(t)); addsp!(K, cd, 1im * Ω(t))     # 2i·Ω/2 (c + c†)
+        end
+        for i in 1:no_cavs
+            addsp!(K, Na[i], abs2(g[i]))
+            addsp!(K, adc[i], 2rg * conj(g[i]))
             for j in 1:i-1
-                K += 2 * conj(g[i]) * g[j] * ada[(i, j)]
+                addsp!(K, ada[(i, j)], 2 * conj(g[i]) * g[j])
             end
         end
-        K = -0.5 * K
-        Kρ = K * ρ
-        dρ .= Kρ .+ Kρ' .+ (L * ρ) * L' .- κ .* ρ .+ κ .* (Z * ρ * Z)
+        K .*= -0.5
+        build_L!(L, t)
+        mul!(T1, K, ρ)
+        dρ .= T1 .+ T1' .+ κ .* (zz .- 1) .* ρ
+        mul!(T2, L, ρ)
+        mul!(dρ, T2, L', true, true)
         return nothing
     end
     ρ = zeros(ComplexF64, D, D)
@@ -105,7 +134,7 @@ function fock_evolve(gv_f, no_cavs, gamma, depha, t_save; excited, nmax, Ω=noth
                 cav_pops[k, i, s[i+1] + 1] += d[m]
             end
         end
-        L = Lof(t)
+        build_L!(L, t)
         flux[k] = real(dot(L, L * ρ))      # Σ conj(L)∘(Lρ) = Tr(L ρ L†)
     end
     t_end = t_save[end]
@@ -113,7 +142,7 @@ function fock_evolve(gv_f, no_cavs, gamma, depha, t_save; excited, nmax, Ω=noth
     k = 1
     for (ta, tb, dtmax) in segments
         integ = init(ODEProblem(f!, ρ, (ta, tb)), Tsit5(); reltol=reltol, abstol=abstol, dtmax=dtmax, dt=1e-10,
-                     save_everystep=false)
+                     save_everystep=false, maxiters=10^8)
         while k <= nt && t_save[k] <= tb
             t_save[k] > integ.t && step!(integ, t_save[k] - integ.t, true)
             record!(k, integ.u, t_save[k])
@@ -136,7 +165,7 @@ if "sp_pops" in stages
     no_cavs, depha, t_end = 10, 0.01, 20.0
     file = joinpath(DATA_DIR, "sp_pops_ncav$(no_cavs)_dep$(round(Int, depha*10000))_tf$(Int(t_end)).jld2")
     if isfile(file)
-        log("exists: $file")
+        say("exists: $file")
     else
         wall = @elapsed begin
             # g2 grid 2dt/5 (the capture_photon couplings use dt/5; nᵢ change by ~1e-7, a quarter of the memory)
@@ -144,7 +173,7 @@ if "sp_pops" in stages
             t_save = save_grid(t_end)
             r = fock_evolve(gv_f, no_cavs, gamma, depha, t_save; excited=true, nmax=1)
         end
-        log("sp_pops: $(round(wall, digits=1)) s, nᵢ = $(round.(e_vals, sigdigits=3)), final P_e = $(r.P_e[end])")
+        say("sp_pops: $(round(wall, digits=1)) s, nᵢ = $(round.(e_vals, sigdigits=3)), final P_e = $(r.P_e[end])")
         jldsave(file; no_cavs, depha, t_end, t_save, r.P_e, r.cav_pops, r.flux, r.P_N, e_vals, t_modes,
                 modes=fix_phase(V), wall)
     end
@@ -159,14 +188,14 @@ drv_tag = "ncav$(drv_ncav)_dep$(round(Int, drv_depha*10000))_tau$(round(Int, drv
 if "drv_pops" in stages
     file = joinpath(DATA_DIR, "drv_pops_$(drv_tag).jld2")
     if isfile(file)
-        log("exists: $file")
+        say("exists: $file")
     else
         wall = @elapsed begin
             gv_f, e_vals, Ω, t_pulse, Ω0, (t_modes, V) = drv_couplings()
             t_save = save_grid(drv_tend; t_fine_end=t_pulse, dt_fine=drv_τ/20)
             r = fock_evolve(gv_f, drv_ncav, gamma, drv_depha, t_save; excited=false, nmax=3, Ω=Ω, τ=drv_τ, t_pulse=t_pulse)
         end
-        log("drv_pops: $(round(wall, digits=1)) s, Ω0 = $Ω0, final P(N) = $(r.P_N[end, :]), P_e = $(r.P_e[end])")
+        say("drv_pops: $(round(wall, digits=1)) s, Ω0 = $Ω0, final P(N) = $(r.P_N[end, :]), P_e = $(r.P_e[end])")
         jldsave(file; no_cavs=drv_ncav, depha=drv_depha, τ=drv_τ, t_end=drv_tend, t_save, r.P_e, r.cav_pops, r.flux,
                 r.P_N, e_vals, t_modes, modes=fix_phase(V), Ω0, t_pulse, wall)
     end
@@ -178,14 +207,14 @@ end
 if "drv_chi" in stages
     file = joinpath(DATA_DIR, "drv_chi_$(drv_tag).jld2")
     if isfile(file)
-        log("exists: $file")
+        say("exists: $file")
     else
         wall = @elapsed begin
             couplings = drv_couplings()[1:5]
             ph, s, e_vals, (t_hist, linkdims_hist, Ω0) = MPOFuncs.capture_photon_driven(drv_ncav, drv_depha, gamma, drv_τ, dt,
                 drv_tend; couplings=couplings, progress_every=60.0)
         end
-        log("drv_chi: $(round(wall/60, digits=1)) min, final χ $(linkdims_hist[end])")
+        say("drv_chi: $(round(wall/60, digits=1)) min, final χ $(linkdims_hist[end])")
         jldsave(file; no_cavs=drv_ncav, depha=drv_depha, τ=drv_τ, t_end=drv_tend, t_hist, linkdims_hist=collect.(linkdims_hist),
                 e_vals, Ω0, t_pulse=couplings[4], wall)
     end

@@ -1,0 +1,70 @@
+bell dephasing 0.0  63.9 s
+bell dephasing 0.001  13.2 s
+bell dephasing 0.002  6.1 s
+bell dephasing 0.003  6.7 s
+bell dephasing 0.004  6.8 s
+bell dephasing 0.005  6.9 s
+bell dephasing 0.006  7.7 s
+bell dephasing 0.007  8.3 s
+bell dephasing 0.008  6.8 s
+bell dephasing 0.009  7.4 s
+bell dephasing 0.01  7.8 s
+bell dephasing 0.011  7.3 s
+bell dephasing 0.012  7.8 s
+bell dephasing 0.013  7.3 s
+bell dephasing 0.014  7.2 s
+bell dephasing 0.015  8.3 s
+bell dephasing 0.016  7.7 s
+bell dephasing 0.017  7.2 s
+bell dephasing 0.018  7.5 s
+bell dephasing 0.019  7.4 s
+bell dephasing 0.02  7.6 s
+ghz dephasing 0.0  33.3 s
+ghz dephasing 0.001  21.5 s
+ghz dephasing 0.002  28.5 s
+ghz dephasing 0.003  29.1 s
+ghz dephasing 0.004  28.7 s
+ghz dephasing 0.005  27.3 s
+ghz dephasing 0.006  25.8 s
+ghz dephasing 0.007  26.0 s
+ghz dephasing 0.008  27.4 s
+ghz dephasing 0.009  26.2 s
+ghz dephasing 0.01  26.9 s
+ghz dephasing 0.011  26.8 s
+ghz dephasing 0.012  27.3 s
+ghz dephasing 0.013  25.7 s
+ghz dephasing 0.014  25.0 s
+ghz dephasing 0.015  26.7 s
+ghz dephasing 0.016  26.7 s
+ghz dephasing 0.017  28.3 s
+ghz dephasing 0.018  30.5 s
+ghz dephasing 0.019  29.3 s
+ghz dephasing 0.02  28.3 s
+driven dephasing 0.0  1519.1 s
+driven dephasing 0.0025  1297.2 s
+
+[73124] signal (15): Terminated: 15
+in expression starting at /Users/ygup3491/Documents/Documents - ADQG22GYJ0N/Errors-in-FBQC-Code/Code/Ch2_Code/ch2_results_gen.jl:83
+__psynch_cvwait at /usr/lib/system/libsystem_kernel.dylib (unknown line)
+unknown function (ip: 0x0)
+__psynch_cvwait at /usr/lib/system/libsystem_kernel.dylib (unknown line)
+unknown function (ip: 0x0)
+__psynch_cvwait at /usr/lib/system/libsystem_kernel.dylib (unknown line)
+unknown function (ip: 0x0)
+__psynch_cvwait at /usr/lib/system/libsystem_kernel.dylib (unknown line)
+unknown function (ip: 0x0)
+__psynch_cvwait at /usr/lib/system/libsystem_kernel.dylib (unknown line)
+unknown function (ip: 0x0)
+__psynch_cvwait at /usr/lib/system/libsystem_kernel.dylib (unknown line)
+unknown function (ip: 0x0)
+__psynch_cvwait at /usr/lib/system/libsystem_kernel.dylib (unknown line)
+unknown function (ip: 0x0)
+__psynch_cvwait at /usr/lib/system/libsystem_kernel.dylib (unknown line)
+unknown function (ip: 0x0)
+__psynch_cvwait at /usr/lib/system/libsystem_kernel.dylib (unknown line)
+unknown function (ip: 0x0)
+__psynch_cvwait at /usr/lib/system/libsystem_kernel.dylib (unknown line)
+unknown function (ip: 0x0)
+.Lzaxpy_kernel_F4 at /Users/ygup3491/.julia/juliaup/julia-1.10.4+0.aarch64.apple.darwin14/lib/julia/libopenblas64_.dylib (unknown line)
+unknown function (ip: 0x0)
+Allocations: 528048366 (Pool: 520436285; Big: 7612081); GC: 14619

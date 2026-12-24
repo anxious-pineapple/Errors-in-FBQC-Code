@@ -600,7 +600,9 @@ end
 #   ε_res: mode j is only resolved once it has carried ε_res of its photon (see comments below).
 #   n_eig: compute only the n_eig largest eigenvalues/modes (≥ no_cavs); nothing = all of them.
 #   t_min: floor on t in gᵥ(t) ~ 1/√t, see below. The couplings are only built with it, so it doesn't change nᵢ.
-function g2(gamma, deph, t_fin, dt, no_cavs; reverse=false, Δ=0.0, ε_res=1e-10, n_eig=nothing, t_min=1e-8)
+#   modes: also return (t_list, V), V[:, i] the mode function vᵢ(t) on the grid (∫|vᵢ|² = 1, arbitrary phase), for the
+#          no_cavs largest modes, as a third value.
+function g2(gamma, deph, t_fin, dt, no_cavs; reverse=false, Δ=0.0, ε_res=1e-10, n_eig=nothing, t_min=1e-8, modes=false)
 
     basis = SpinBasis(1//2)
     a = sigmam(basis)
@@ -683,6 +685,7 @@ function g2(gamma, deph, t_fin, dt, no_cavs; reverse=false, Δ=0.0, ε_res=1e-10
         G_spl = cubic_spline_interpolation(0:dt:t_fin, G[:, j]; extrapolation_bc=Line())
         push!(gv_f, t -> G_spl(t) / sqrt(max(t, t_min)))
     end
+    modes && return gv_f, eigenvals, (t_list, eigens[:, 1:no_cavs])
     return gv_f, eigenvals
 end
 
@@ -1029,8 +1032,9 @@ end
 
 # Couplings for the driven emitter. Grid: step τ/10 through the pulse [0, t0 + 5τ], dt_g2 after it.
 # Returns (gv_f, eigenvals, Ω, t_pulse, Ω0): the cavity couplings, mode photon numbers, the pulse Ω(t), the end of
-# the pulse window, and the optimised amplitude.
-function driven_couplings(no_cavs, deph, gamma, τ, t_fin, dt_g2; Δ=0.0, ε_res=1e-10, ode_tol=1e-10, Ω0=nothing)
+# the pulse window, and the optimised amplitude. modes = true adds a sixth value (t_list, V), V[:, i] the mode function
+# vᵢ(t) on the (piecewise-uniform) grid, ∫|vᵢ|² = 1, arbitrary phase.
+function driven_couplings(no_cavs, deph, gamma, τ, t_fin, dt_g2; Δ=0.0, ε_res=1e-10, ode_tol=1e-10, Ω0=nothing, modes=false)
     basis = SpinBasis(1//2)
     a = sigmam(basis)
     at = sigmap(basis)
@@ -1100,6 +1104,7 @@ function driven_couplings(no_cavs, deph, gamma, τ, t_fin, dt_g2; Δ=0.0, ε_res
         push!(gv_f, t -> t <= t_pulse ? G_fine(t) : G_coarse(t))
     end
     Ω(t) = Ω0 * exp(-(t-t0)^2 / (2*τ^2))
+    modes && return gv_f, eigenvals, Ω, t_pulse, Ω0, (t_list, eigens)
     return gv_f, eigenvals, Ω, t_pulse, Ω0
 end
 
